@@ -59,3 +59,37 @@ Think of Docker like packing a lunchbox for school:
 - **Build Context Hygiene:** `.dockerignore` prevents local virtual environments, `.git` history, and bytecode caches from bloating the daemon context or invalidating cache layers.
 - **Container Security (Principle of Least Privilege):** Explicitly creating a non-privileged system user/group (`UID/GID 10001`, `--shell /sbin/nologin`) and switching via `USER appuser` mitigates container breakout and privilege-escalation risks compared to Docker's default `root` (`UID 0`) execution.
 - **Runtime Ergonomics & Observability:** Setting `PYTHONUNBUFFERED=1` ensures stdout/stderr logs flush immediately to container log drivers, `PYTHONDONTWRITEBYTECODE=1` avoids unnecessary `.pyc` writes in an immutable filesystem, and `GET /health` provides a lightweight liveness probe for orchestrators and load balancers.
+
+---
+
+## PAY-003 · Compose with Postgres, Redis and the API
+
+### What We Did
+- Created `compose.yaml` at the repository root defining three services (`postgres`, `redis`, and `payments-api`) on a shared Compose network.
+- Configured named volumes (`postgres_data` and `redis_data`) so database and Redis state persist outside the container lifecycle.
+- Added `healthcheck` probes for all three services (`pg_isready` for Postgres, `redis-cli ping` for Redis, and Python `urllib.request` against `/health` for `payments-api`).
+- Configured `payments-api` with `depends_on` (`condition: service_healthy`) for both `postgres` and `redis`.
+- Created `.env.example` with local default credentials and updated `README.md` with Docker Compose commands.
+- Verified with `docker compose up` that all three services start and report `healthy` *(explicit Postgres restart persistence test skipped)*.
+
+### What We Learned
+- Docker Compose automatically creates a private network where containers reach each other by service name (`postgres`, `redis`) rather than `localhost`.
+- `depends_on` alone only waits for a container process to start, not for the database inside to finish booting; `condition: service_healthy` prevents race-condition crashes at startup.
+- Named volumes decouple stateful data from ephemeral containers so `docker compose down` removes containers without wiping the database (unless `-v` is passed).
+- Slim base images (`python:3.11-slim`) don't ship `curl`, so built-in `python -c "import urllib.request; ..."` is a lightweight, zero-dependency way to run HTTP healthchecks.
+
+### Explain Like I'm 10
+Imagine you're opening a lemonade stand with three helpers:
+- **Postgres** is the notebook where you write down every sale.
+- **Redis** is the sticky-note pad for quick reminders.
+- **`payments-api`** is the cashier talking to customers.
+
+**Docker Compose** is the manager who opens the whole stand with one whistle (`docker compose up`):
+- **Healthchecks & `depends_on`** mean the manager doesn't let the cashier open the window until the notebook and sticky-note pad are actually on the table and ready.
+- **Named volumes** mean at the end of the day when you pack up the stand (`docker compose down`), you keep the notebook safe in a drawer instead of throwing it in the trash—so tomorrow morning all your notes are still there!
+
+### Software Engineer Explanation
+- **Service Orchestration & DNS:** `compose.yaml` declares a multi-container topology on a shared bridge network with embedded DNS resolution (`postgres:5432`, `redis:6379`), eliminating hardcoded IPs and manual container linking.
+- **Startup Ordering & Readiness:** Using `depends_on` with `condition: service_healthy` enforces a readiness barrier—Compose polls `pg_isready` and `redis-cli ping` before starting `payments-api`, avoiding transient connection-refused errors during cold starts.
+- **Stateful Persistence:** Declaring top-level named volumes (`postgres_data:/var/lib/postgresql/data`, `redis_data:/data` with `--appendonly yes`) separates container ephemerality from storage lifecycle, preserving state across container recreations.
+- **Zero-Dependency Probes:** Probing `/health` via Python's stdlib `urllib.request` avoids bloating the minimal runtime image with `curl` or `wget` solely for healthchecks.

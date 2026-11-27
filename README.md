@@ -43,6 +43,24 @@ Simulated payments backend featuring idempotent payment APIs, a double-entry led
    pre-commit install
    ```
 
+### Running with Docker Compose
+
+Start Postgres, Redis, and `payments-api`:
+```bash
+docker compose up -d --build
+```
+
+Check service health:
+```bash
+docker compose ps
+curl http://localhost:8000/health
+```
+
+Stop containers (preserving database volumes):
+```bash
+docker compose down
+```
+
 ## Code Quality
 
 Run lint checks with Ruff:
