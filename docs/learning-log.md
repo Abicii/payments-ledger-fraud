@@ -93,3 +93,31 @@ Imagine you're opening a lemonade stand with three helpers:
 - **Startup Ordering & Readiness:** Using `depends_on` with `condition: service_healthy` enforces a readiness barrier—Compose polls `pg_isready` and `redis-cli ping` before starting `payments-api`, avoiding transient connection-refused errors during cold starts.
 - **Stateful Persistence:** Declaring top-level named volumes (`postgres_data:/var/lib/postgresql/data`, `redis_data:/data` with `--appendonly yes`) separates container ephemerality from storage lifecycle, preserving state across container recreations.
 - **Zero-Dependency Probes:** Probing `/health` via Python's stdlib `urllib.request` avoids bloating the minimal runtime image with `curl` or `wget` solely for healthchecks.
+
+---
+
+## PAY-004 · Configuration from Environment
+
+### What We Did
+- Added `pydantic-settings` to `services/payments-api/pyproject.toml`.
+- Created `services/payments-api/app/config.py` with a `Settings(BaseSettings)` class defining required connection strings (`database_url`, `redis_url`) without defaults and optional app settings (`app_name`, `environment`, `log_level`) with safe defaults.
+- Configured `SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")` so local `.env` files work smoothly while ignoring container-only variables like `POSTGRES_USER`.
+- Wired `settings` into `services/payments-api/app/main.py` so configuration is validated immediately on import/startup.
+- Expanded `.env.example` with `DATABASE_URL`, `REDIS_URL`, `ENVIRONMENT`, and `LOG_LEVEL` placeholders (keeping real secrets out of Git).
+- Verified both paths: `docker compose up -d --build` started `payments-api` as `healthy`, while `docker run --rm ledgerline-payments-api` (without env vars) failed fast with `ValidationError` for `database_url` and `redis_url`.
+
+### What We Learned
+- **12-Factor Config:** Separating configuration from code lets the exact same Docker image run in local dev, staging, and production just by changing environment variables.
+- **Fail-Fast Validation:** Leaving required fields without defaults in `BaseSettings` guarantees the app refuses to start with incomplete config rather than failing unexpectedly mid-request.
+- **`extra="ignore"`:** Essential when `.env` files are shared with other services (like Postgres) that define their own environment variables.
+
+### Explain Like I'm 10
+Imagine you're about to drive a car on a road trip:
+- **Hardcoding config** is like welding the destination address onto the steering wheel—if you want to go somewhere else, you have to rebuild the car!
+- **Environment variables (`.env` / Compose)** are like typing the address into GPS before each trip—same car, different destination.
+- **Fail-fast (`Settings`)** is the car's dashboard check before you even leave the driveway: if there's no gas or no destination entered, the car refuses to start and tells you *"Hey, you forgot `DATABASE_URL`!"* instead of breaking down 50 miles later on the highway.
+
+### Software Engineer Explanation
+- **Twelve-Factor App (Factor III – Config):** Decouples deployment-specific configuration and credentials from application source code, enabling immutable build artifacts across environments while preventing secret leakage in version control.
+- **Schema-Driven Startup Validation:** `pydantic-settings` (`BaseSettings`) binds environment variables and `.env` sources to typed Python attributes with case-insensitive resolution and strict validation at module import time (`settings = Settings()`), enforcing fail-fast semantics.
+- **Precedence & Isolation:** OS/container environment variables take precedence over `.env` fallback files, and `extra="ignore"` prevents unrelated infrastructure variables (e.g., `POSTGRES_*`) from triggering `Extra inputs are not permitted` errors.
