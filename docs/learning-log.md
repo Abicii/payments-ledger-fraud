@@ -339,3 +339,27 @@ Imagine putting groceries on a checkout belt one item at a time:
 - **ACID-Boundary Invariant Enforcement:** Using PostgreSQL's `CREATE CONSTRAINT TRIGGER ... DEFERRABLE INITIALLY DEFERRED` defers `SUM(debits) == SUM(credits)` validation to transaction `COMMIT`, allowing multi-row `INSERT`s within a transaction while strictly forbidding unbalanced commits.
 - **Multi-Currency Grouping:** Grouping by `currency` inside `check_ledger_transaction_balanced()` ensures each currency leg balances independently and raises `SQLSTATE 23514` (`check_violation`).
 - **Commit-Level Testing:** Unlike rollback-only unit fixtures, `test_balanced_transactions.py` exercises real `COMMIT` boundaries to verify that `INSERT`s succeed mid-transaction and `CheckViolationError` fires upon `COMMIT` with full rollback.
+
+---
+
+## PAY-105 · Append-Only Entries
+
+### What We Did
+- Created Alembic migration `services/payments-api/alembic/versions/0004_append_only_entries.py` defining:
+  - PL/pgSQL function `prevent_ledger_entry_mutation()` raising `restrict_violation` (`23001`).
+  - `BEFORE UPDATE OR DELETE ON ledger_entries FOR EACH ROW` trigger `trg_ledger_entries_immutable`.
+- Updated `services/payments-api/tests/test_smoke.py` to expect Alembic revision `0004`.
+- Updated `commit_conn` cleanup in `services/payments-api/tests/test_balanced_transactions.py` to use `TRUNCATE TABLE` (since `DELETE` is now blocked by the append-only trigger).
+- Added `services/payments-api/tests/test_append_only_entries.py` verifying that both `UPDATE` and `DELETE` on `ledger_entries` raise `RestrictViolationError`.
+
+### What We Learned
+- **Triggers Over `REVOKE`:** A `BEFORE UPDATE OR DELETE` trigger blocks even the table owner/superuser from mutating posted ledger rows, whereas `REVOKE` only restricts non-owner roles.
+- **Test Cleanup with `TRUNCATE`:** `TRUNCATE TABLE` bypasses row-level `BEFORE DELETE` triggers, making it ideal for resetting test tables while keeping `DELETE` strictly forbidden.
+
+### Explain Like I'm 10
+Think of `ledger_entries` as a **stone tablet** where you can only carve new lines at the bottom:
+- If someone tries to use an eraser (`DELETE`) or chisel over an old number (`UPDATE`), a guard immediately yells *"Stop! Append-only!"* and refuses to let them touch it.
+
+### Software Engineer Explanation
+- **Storage-Layer Immutability:** Attaching a `BEFORE UPDATE OR DELETE` row trigger (`trg_ledger_entries_immutable`) guarantees append-only semantics across all database roles, preventing silent historical tampering or accidental `DELETE`s.
+- **Auditability Guarantee:** Combined with `0003`'s deferred balance trigger, once a balanced transaction commits, its entries are permanently immutable; corrections must be modeled as compensating transactions.

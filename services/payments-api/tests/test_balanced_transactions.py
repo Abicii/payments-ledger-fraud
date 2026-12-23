@@ -14,9 +14,9 @@ async def commit_conn(
     try:
         yield conn
     finally:
-        await conn.execute("DELETE FROM ledger_entries")
-        await conn.execute("DELETE FROM ledger_transactions")
-        await conn.execute("DELETE FROM accounts")
+        await conn.execute(
+            "TRUNCATE TABLE ledger_entries, ledger_transactions, accounts"
+        )
         await conn.close()
 
 
