@@ -90,6 +90,12 @@ class LedgerTransaction(Base):
     """Atomic business event grouping balanced debit and credit entries."""
 
     __tablename__ = "ledger_transactions"
+    __table_args__ = (
+        CheckConstraint(
+            "reverses_transaction_id <> id",
+            name="ck_ledger_transactions_no_self_reverse",
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
@@ -98,6 +104,12 @@ class LedgerTransaction(Base):
         String(255), unique=True, nullable=True
     )
     reference: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reverses_transaction_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("ledger_transactions.id", ondelete="RESTRICT"),
+        unique=True,
+        nullable=True,
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

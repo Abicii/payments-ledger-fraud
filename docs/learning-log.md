@@ -432,3 +432,25 @@ Instead of testing your piggy-bank rules with just 2 examples you made up, **Hyp
 
 ### Software Engineer Explanation
 - **Invariant-Driven Fuzzing:** Using Hypothesis (`max_examples=1000`) validates double-entry conservation (`SUM(balances) == 0`, `SUM(debits) == SUM(credits)`) and non-negativity (`balance >= 0`) across arbitrary transfer graphs, complementing targeted `post_transaction()` database integration tests.
+
+---
+
+## PAY-109 · Reversals as Compensating Transactions
+
+### What We Did
+- Added `reverses_transaction_id` (`UUID`, `UNIQUE`, self-FK, `CHECK (reverses_transaction_id <> id)`) to `LedgerTransaction` in `services/payments-api/app/db/models.py` and Alembic migration `0006_transaction_reversals.py`.
+- Refactored `post_transaction()` in `services/payments-api/app/services/ledger.py` around `_post_transaction_in_tx()` and added `reverse()`:
+  - Locks the original `LedgerTransaction` (`FOR UPDATE`), verifies it exists and hasn't already been reversed, flips every entry (`DEBIT` ↔ `CREDIT`), and posts a linked compensating transaction atomically.
+- Updated `tests/test_smoke.py` to expect revision `0006`.
+- Added `services/payments-api/tests/test_reversals.py` verifying original rows remain untouched, balances are fully restored, and double-reversals raise `AlreadyReversedError`.
+
+### What We Learned
+- **Compensating Transactions:** In an append-only ledger, refunds/voids never mutate old rows—they append opposite entries linked to the original transaction.
+- **Single-Reversal Guarantee:** Combining `FOR UPDATE` on the original transaction row with a `UNIQUE` `reverses_transaction_id` constraint prevents duplicate refunds under concurrency.
+
+### Explain Like I'm 10
+Because our ledger is written in **pen** (never pencil!), if you accidentally charged someone ₹50 and need to refund it, you don't scribble out the old line—you write a **new line** right below it: *"Undo receipt #101: give ₹50 back!"* That way everyone can see both the mistake and the refund, and the piggy banks go right back to their original totals!
+
+### Software Engineer Explanation
+- **Immutable Compensating Postings:** `reverse()` preserves full audit history by appending a balanced contra-transaction linked via `reverses_transaction_id` rather than mutating `ledger_entries`.
+- **Idempotent Reversal Guard:** Acquiring `SELECT ... FOR UPDATE` on the target `ledger_transactions` row plus enforcing a `UNIQUE` index on `reverses_transaction_id` eliminates concurrent double-reversal race conditions.
