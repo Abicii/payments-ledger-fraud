@@ -235,3 +235,26 @@ Think of **GitHub Actions** like an automatic referee that watches your code loc
 - **Automated Verification Pipeline:** `.github/workflows/ci.yml` defines a declarative CI workflow triggered on `push` and `pull_request` events, running `lint`, `test`, and `docker-build` concurrently on ephemeral `ubuntu-latest` runners.
 - **Zero-Config Integration Testing in CI:** Because GitHub-hosted Ubuntu runners include a Docker Engine, `testcontainers` runs real PostgreSQL integration tests in CI identically to local development without extra service-container boilerplate.
 - **Visibility:** Embedding the workflow's SVG badge in `README.md` surfaces live build health on the repository landing page.
+
+---
+
+## PAY-101 · ADR-001: Ledger Design (No Code)
+
+### What We Did
+- Authored `docs/adr/ADR-001-ledger-design.md` defining our double-entry ledger architecture before writing schema or API code.
+- Documented the five account types (`Asset`, `Liability`, `Equity`, `Revenue`, `Expense`), the structure of a Ledger Transaction + Ledger Entries (in integer minor units, never floats), and the three core invariants.
+
+### What We Learned
+- **Why Double-Entry:** Mutable `balance` columns lose history and hide bugs; double-entry makes every dollar/cent traceable from source account to destination account.
+- **The 3 Invariants:** (1) Debits always equal credits per transaction, (2) entries are immutable/append-only (refunds/fixes add new reversing entries), and (3) balances are derived from `SUM(entries)` (any stored balance is just a cache).
+
+### Explain Like I'm 10
+Think of a ledger like a **pen-only** class notebook for trading stickers:
+- You are **never allowed to use an eraser** (entries are immutable). If you accidentally gave Sam 5 stickers instead of 3, you don't erase it—you write a new line: *"Sam gave 2 stickers back."*
+- Every trade has to be fair and balanced (**debits = credits**): stickers don't magically appear out of thin air—if Sam gets +5 stickers, someone else's pile has -5.
+- To know how many stickers you have right now, you just **add up all the lines** in the notebook (balances are derived from entries).
+
+### Software Engineer Explanation
+- **Append-Only Event-Sourced Accounting:** Modeling state as immutable `ledger_transactions` and `ledger_entries` (in integer minor units) guarantees full auditability and deterministic reconciliation, avoiding lost-update and non-auditable mutation hazards of `UPDATE balance` designs.
+- **Zero-Sum Conservation Invariant:** Enforcing `SUM(debits) == SUM(credits)` per transaction and currency within a single ACID boundary ensures conservation of value across multi-leg postings (e.g., principal + platform fee splits).
+- **CQRS-Style Derived Balances:** Treating `SUM(entries)` as the single source of truth means any cached `account_balances` table used for O(1) read latency or pessimistic locking (`SELECT ... FOR UPDATE`) remains a rebuildable projection.
