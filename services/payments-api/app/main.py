@@ -29,7 +29,7 @@ async def readiness_check() -> JSONResponse:
 
     # Check Postgres
     try:
-        conn = await asyncpg.connect(settings.database_url, timeout=2.0)
+        conn = await asyncpg.connect(settings.database_url, timeout=2)
         try:
             await conn.fetchval("SELECT 1")
             checks["database"] = "ok"

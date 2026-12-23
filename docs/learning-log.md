@@ -149,3 +149,31 @@ Imagine a busy pizza shop:
 - **Probes & Graceful Degradation:** Decoupling `GET /health` (process liveness) from `GET /ready` (dependency readiness via `asyncpg` and `redis.asyncio` with short timeouts and `503` fallback) prevents cascading container restart loops during transient database or cache outages.
 - **Async Context Propagation:** Using `contextvars.ContextVar` inside Starlette `BaseHTTPMiddleware` (with `try/finally` token reset) binds `X-Request-ID` to the current coroutine execution context, ensuring zero cross-request leakage under concurrent asyncio workloads.
 - **Unified Structured Telemetry:** `JsonFormatter` serializes `LogRecord` metadata, `request_id`, and `extra` fields as single-line JSON to stdout, while disabling `uvicorn.access` eliminates un-correlated plain-text access logs so 100% of request-scoped log lines carry `request_id`.
+
+---
+
+## PAY-006 · Alembic Baseline
+
+### What We Did
+- Added `alembic>=1.14.0` and `sqlalchemy[asyncio]>=2.0.36` (which includes `greenlet` for async SQLAlchemy) to `services/payments-api/pyproject.toml`, and synced `.venv`.
+- Added `services/payments-api/alembic.ini` and `services/payments-api/alembic/env.py` configured to read `DATABASE_URL` dynamically from `app.config.settings` (converting `postgresql://` to `postgresql+asyncpg://`).
+- Created the baseline revision `services/payments-api/alembic/versions/0001_baseline.py` (`revision = "0001"`, `down_revision = None`).
+- Updated `services/payments-api/Dockerfile` to copy `alembic.ini` and `alembic/` into `/app/`.
+- Created a root `Makefile` with `migrate`, `up`, `down`, `build`, `logs`, and `lint` targets.
+- Verified on a clean DB inside Compose (`docker compose down -v` → `docker compose up -d --build` → `alembic upgrade head` → confirmed `alembic_version` holds `0001`).
+
+### What We Learned
+- **Database Migrations:** Alembic versions database schema changes just like Git versions code, ensuring every environment applies the exact same steps in order.
+- **`sqlalchemy[asyncio]`:** Async SQLAlchemy requires `greenlet` (installed via the `[asyncio]` extra, not plain `sqlalchemy`).
+- **Container Packaging:** Any migration files (`alembic.ini`, `alembic/`) executed inside the container must be explicitly `COPY`'d in the `Dockerfile`.
+
+### Explain Like I'm 10
+Imagine you and your friends are all building the same LEGO castle at home, and every week you add new rooms:
+- **Alembic** is the numbered instruction booklet (`Page 1`, `Page 2`, `Page 3`).
+- The **baseline revision (`0001`)** is **Page 1**—it puts a sticker on the baseplate saying *"We are on Page 1!"* (`alembic_version`) so later pages know where to start.
+- **`make migrate`** is a single button that tells the database: *"Read any new pages in the booklet you haven't built yet!"*
+
+### Software Engineer Explanation
+- **Schema Version Control:** Alembic tracks applied DDL revisions in `alembic_version` inside PostgreSQL, enabling deterministic, idempotent schema evolution (`alembic upgrade head`) across local, CI, and production environments.
+- **12-Factor Async Migration Runner:** `alembic/env.py` avoids hardcoding credentials in `alembic.ini` by sourcing `settings.database_url` at runtime and adapting the scheme to `postgresql+asyncpg://` for SQLAlchemy's `AsyncEngine` (`NullPool` to avoid pooled connection leaks during CLI runs, backed by `greenlet` via `sqlalchemy[asyncio]`).
+- **Developer Ergonomics:** Root `Makefile` standardizes common Compose and migration workflows (`make migrate`), while updating `Dockerfile` ensures migration assets are baked into the immutable image.

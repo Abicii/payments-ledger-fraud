@@ -19,9 +19,11 @@ WORKDIR /app
 RUN groupadd --gid 10001 appgroup && \
     useradd --uid 10001 --gid appgroup --shell /sbin/nologin --no-create-home appuser
 
-# Copy virtual environment and application code
+# Copy virtual environment, application code, and Alembic migrations
 COPY --from=builder /app/.venv /app/.venv
 COPY app/ /app/app/
+COPY alembic.ini /app/alembic.ini
+COPY alembic/ /app/alembic/
 
 RUN chown -R appuser:appgroup /app
 
