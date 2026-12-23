@@ -413,3 +413,22 @@ Imagine trading Pokémon cards with a friend:
 ### Software Engineer Explanation
 - **Transactional Boundary:** `post_transaction()` executes `LedgerTransaction` creation, `LedgerEntry` appends, and `AccountBalance` updates within a single PostgreSQL ACID transaction (`async with session.begin():`), ensuring full rollback on any domain, constraint, or infrastructure failure.
 - **Deterministic Pessimistic Locking:** Acquiring row locks (`SELECT ... FOR UPDATE`) ordered by `Account.id` eliminates lock-order inversion deadlocks between concurrent transfers touching overlapping account pairs.
+
+---
+
+## PAY-108 · Property-Based Tests
+
+### What We Did
+- Added `hypothesis>=6.120.0` to `[project.optional-dependencies] dev` in `services/payments-api/pyproject.toml` and installed it into `.venv`.
+- Created `services/payments-api/tests/test_ledger_properties.py` with:
+  - A Hypothesis property test (`@settings(max_examples=1000)`) generating 1,000 random sequences of transfers and asserting after every step that no customer wallet goes negative, the global balance sum is `0`, and `total_debits == total_credits`.
+  - A randomized real-Postgres test exercising `post_transaction()` across random transfers and overdrafts and asserting the exact same invariants in `account_balances` and `ledger_entries`.
+
+### What We Learned
+- **Property-Based Testing:** Instead of checking a few hand-picked examples, Hypothesis generates 1,000 random event sequences to stress-test financial invariants (*conservation of money* and *non-negative wallets*).
+
+### Explain Like I'm 10
+Instead of testing your piggy-bank rules with just 2 examples you made up, **Hypothesis** is a robot that tries **1,000 random games** of kids trading coins back and forth—trying to trick your math! If after 1,000 random games nobody ever has negative coins and the total coins never change, your rules are rock-solid.
+
+### Software Engineer Explanation
+- **Invariant-Driven Fuzzing:** Using Hypothesis (`max_examples=1000`) validates double-entry conservation (`SUM(balances) == 0`, `SUM(debits) == SUM(credits)`) and non-negativity (`balance >= 0`) across arbitrary transfer graphs, complementing targeted `post_transaction()` database integration tests.
