@@ -363,3 +363,26 @@ Think of `ledger_entries` as a **stone tablet** where you can only carve new lin
 ### Software Engineer Explanation
 - **Storage-Layer Immutability:** Attaching a `BEFORE UPDATE OR DELETE` row trigger (`trg_ledger_entries_immutable`) guarantees append-only semantics across all database roles, preventing silent historical tampering or accidental `DELETE`s.
 - **Auditability Guarantee:** Combined with `0003`'s deferred balance trigger, once a balanced transaction commits, its entries are permanently immutable; corrections must be modeled as compensating transactions.
+
+---
+
+## PAY-106 · `account_balances` with a Non-Negative Guard
+
+### What We Did
+- Added `AccountBalance` model to `services/payments-api/app/db/models.py` (`account_id`, `balance_minor`, `version`, `allow_negative`, `updated_at`).
+- Created Alembic migration `services/payments-api/alembic/versions/0005_account_balances.py` with `CHECK (allow_negative OR balance_minor >= 0)` so customer accounts (`allow_negative = FALSE`) can never be overdrawn.
+- Updated `tests/test_smoke.py` to expect revision `0005` and updated `tests/test_balanced_transactions.py` cleanup to include `account_balances`.
+- Added `services/payments-api/tests/test_account_balances.py` verifying that Postgres blocks customer overdrafts (`CheckViolationError`), allows negative balances on `allow_negative = TRUE` system accounts, and supports `version`-based optimistic locking.
+
+### What We Learned
+- **Cached Balance + Overdraft Guard:** SQL `CHECK` constraints can't run `SUM()` across `ledger_entries`, so maintaining an `account_balances` projection lets Postgres itself enforce `balance_minor >= 0` on customer wallets.
+- **Optimistic Locking (`version`):** Checking `WHERE account_id = $1 AND version = $2` prevents concurrent requests from double-spending the same balance.
+
+### Explain Like I'm 10
+Think of `account_balances` as a **digital piggy bank counter**:
+- Instead of dumping out all 500 coins and counting them every time (`SUM(ledger_entries)`), you keep a sticky note on the piggy bank showing the current total (`balance_minor`).
+- For customer piggy banks, there's a rule glued to the lid: **"Never go below `0`!"** (`CHECK (balance_minor >= 0)`). If someone tries to take ₹10 out of a ₹5 piggy bank, the piggy bank locks shut!
+
+### Software Engineer Explanation
+- **Materialized Projection with Storage-Layer Overdraft Guard:** `account_balances` caches `balance_minor` per `account_id` with `CHECK (allow_negative OR balance_minor >= 0)`, enforcing non-negative customer wallet invariants directly inside PostgreSQL while permitting contra/funding system accounts (`allow_negative = TRUE`).
+- **Concurrency Control:** Including a monotonic `version` column enables optimistic concurrency control (`UPDATE ... WHERE version = expected_version`) alongside pessimistic locking (`SELECT ... FOR UPDATE`) in high-contention payment flows.
