@@ -207,3 +207,31 @@ Imagine testing a new toy boat:
 - **Ephemeral Integration Infrastructure:** `testcontainers` provisions an isolated `postgres:16-alpine` instance bound to the `pytest` session lifecycle, eliminating shared-state flakiness and manual environment prerequisites in local dev and CI.
 - **Schema Parity & Isolation:** Applying `alembic.command.upgrade(..., "head")` at session startup tests the actual migration path, while per-test `asyncpg` transaction rollbacks (`db_conn`) provide deterministic, sub-millisecond state reset between test cases.
 - **In-Process ASGI Testing:** `httpx.AsyncClient` with `ASGITransport` exercises the full FastAPI/Starlette middleware and routing stack without binding a TCP socket.
+
+---
+
+## PAY-008 · CI Pipeline
+
+### What We Did
+- Created `.github/workflows/ci.yml` triggered on every `push` and `pull_request` with three parallel jobs on `ubuntu-latest`:
+  - **`lint`**: Installs `ruff` and runs `ruff check .`.
+  - **`test`**: Installs `./services/payments-api[dev]` and runs `pytest services/payments-api -v` (using GitHub Actions' pre-installed Docker daemon for Testcontainers).
+  - **`docker-build`**: Builds `services/payments-api` to verify the multi-stage `Dockerfile` stays healthy.
+- Added the live GitHub Actions CI status badge to the top of `README.md`.
+
+### What We Learned
+- **Continuous Integration (CI):** Every push and PR is automatically verified in a clean cloud environment so broken lint, failing tests, or broken Dockerfiles never slip into `main` unnoticed.
+- **Parallel Jobs:** Splitting `lint`, `test`, and `docker-build` into independent jobs gives faster feedback and clear per-check status.
+
+### Explain Like I'm 10
+Think of **GitHub Actions** like an automatic referee that watches your code locker:
+- Every time you turn in new work (`git push`), three referees jump into action at the same time:
+  1. **Lint referee** checks if your handwriting is neat (`ruff check .`).
+  2. **Test referee** runs your toy boats in the inflatable pool (`pytest` + Testcontainers).
+  3. **Docker referee** checks if your lunchbox packs cleanly (`docker build`).
+- If all three give a thumbs-up, your `README.md` gets a shiny green **passing** sticker!
+
+### Software Engineer Explanation
+- **Automated Verification Pipeline:** `.github/workflows/ci.yml` defines a declarative CI workflow triggered on `push` and `pull_request` events, running `lint`, `test`, and `docker-build` concurrently on ephemeral `ubuntu-latest` runners.
+- **Zero-Config Integration Testing in CI:** Because GitHub-hosted Ubuntu runners include a Docker Engine, `testcontainers` runs real PostgreSQL integration tests in CI identically to local development without extra service-container boilerplate.
+- **Visibility:** Embedding the workflow's SVG badge in `README.md` surfaces live build health on the repository landing page.

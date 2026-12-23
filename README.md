@@ -1,5 +1,7 @@
 # Payments Ledger & Fraud Simulation
 
+[![CI](https://github.com/Abicii/payments-ledger-fraud/actions/workflows/ci.yml/badge.svg)](https://github.com/Abicii/payments-ledger-fraud/actions/workflows/ci.yml)
+
 Simulated payments backend featuring idempotent payment APIs, a double-entry ledger, outbox events, and fraud scoring with fallback mechanisms.
 
 ## Tech Stack
