@@ -1,4 +1,4 @@
-.PHONY: up down build logs migrate lint
+.PHONY: up down build logs migrate lint test
 
 up:
 	docker compose up -d --build
@@ -17,3 +17,6 @@ migrate:
 
 lint:
 	ruff check .
+
+test:
+	pytest services/payments-api

@@ -177,3 +177,33 @@ Imagine you and your friends are all building the same LEGO castle at home, and 
 - **Schema Version Control:** Alembic tracks applied DDL revisions in `alembic_version` inside PostgreSQL, enabling deterministic, idempotent schema evolution (`alembic upgrade head`) across local, CI, and production environments.
 - **12-Factor Async Migration Runner:** `alembic/env.py` avoids hardcoding credentials in `alembic.ini` by sourcing `settings.database_url` at runtime and adapting the scheme to `postgresql+asyncpg://` for SQLAlchemy's `AsyncEngine` (`NullPool` to avoid pooled connection leaks during CLI runs, backed by `greenlet` via `sqlalchemy[asyncio]`).
 - **Developer Ergonomics:** Root `Makefile` standardizes common Compose and migration workflows (`make migrate`), while updating `Dockerfile` ensures migration assets are baked into the immutable image.
+
+---
+
+## PAY-007 · Test Harness with pytest and Testcontainers
+
+### What We Did
+- Added `pytest`, `pytest-asyncio`, `testcontainers[postgres]`, and `httpx` under `[project.optional-dependencies] dev` in `services/payments-api/pyproject.toml` and configured `[tool.pytest.ini_options]`.
+- Created `services/payments-api/tests/conftest.py` with:
+  - `postgres_container` (session-scoped, `autouse=True`): starts a real `postgres:16-alpine` container via Testcontainers, sets `DATABASE_URL` / `REDIS_URL`, and runs Alembic `upgrade head`.
+  - `db_conn` (function-scoped): wraps each test in an `asyncpg` transaction that rolls back in `finally` for clean per-test isolation.
+  - `client` (function-scoped): provides an `httpx.AsyncClient` wired to FastAPI via `ASGITransport`.
+- Created `services/payments-api/tests/test_smoke.py` with 4 smoke tests covering Postgres connectivity, Alembic baseline (`0001`), per-test rollback isolation, and `GET /health` + `X-Request-ID`.
+- Added a `test` target to `Makefile` (`pytest services/payments-api`).
+- Ran `.\.venv\Scripts\pytest services/payments-api -v` and observed all 4 tests pass (`4 passed`).
+
+### What We Learned
+- **Real DB Testing vs. Mocks:** Testcontainers spins up a disposable real Postgres container automatically, catching real SQL/migration bugs without manual `docker compose up` setup (locally or in CI).
+- **Session Container + Per-Test Rollback:** Starting one container per test session and rolling back a transaction per test gives both speed and strict test isolation.
+- **Fixture Ordering:** Importing `app.main` inside the `client` fixture ensures `Settings()` reads the Testcontainers `DATABASE_URL` rather than failing before the container boots.
+
+### Explain Like I'm 10
+Imagine testing a new toy boat:
+- **Mocking** is pretending a cardboard box is a swimming pool—your boat might look fine in the box, then sink in real water!
+- **Testcontainers** is an automatic inflatable pool: every time you run tests, a robot inflates a **real mini pool**, fills it with water, tests your boat, and packs the pool away when you're done.
+- **Per-test cleanup** is draining out any splash or soap bubbles between each test so every boat gets clean water.
+
+### Software Engineer Explanation
+- **Ephemeral Integration Infrastructure:** `testcontainers` provisions an isolated `postgres:16-alpine` instance bound to the `pytest` session lifecycle, eliminating shared-state flakiness and manual environment prerequisites in local dev and CI.
+- **Schema Parity & Isolation:** Applying `alembic.command.upgrade(..., "head")` at session startup tests the actual migration path, while per-test `asyncpg` transaction rollbacks (`db_conn`) provide deterministic, sub-millisecond state reset between test cases.
+- **In-Process ASGI Testing:** `httpx.AsyncClient` with `ASGITransport` exercises the full FastAPI/Starlette middleware and routing stack without binding a TCP socket.
