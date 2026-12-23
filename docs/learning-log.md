@@ -282,3 +282,35 @@ Instead of counting money as *"half a rupee"* (`0.5` or `0.1 + 0.2`), which make
 - **Exact Fixed-Point Representation:** Representing money as `(amount: int, currency: str)` in minor units eliminates IEEE-754 binary floating-point rounding drift and keeps `SUM(debits) == SUM(credits)` exact.
 - **Immutable Value Object:** Using `@dataclass(frozen=True, slots=True)` enforces value semantics, currency-match invariants on arithmetic, and explicit rejection of `bool` and `float` types.
 - **Strict Boundary Validation:** `pydantic.StrictInt` disables implicit float-to-int coercion (`10.0 -> 10`) on FastAPI JSON payloads, enforcing integer-only contracts with `422 Unprocessable Entity` responses.
+
+---
+
+## PAY-103 · Schema: `accounts`, `ledger_transactions`, `ledger_entries`
+
+### What We Did
+- Created SQLAlchemy models in `services/payments-api/app/db/models.py` (`Account`, `LedgerTransaction`, `LedgerEntry`, plus `AccountType` and `EntryDirection` enums) and wired `Base.metadata` into `alembic/env.py`.
+- Created Alembic migration `services/payments-api/alembic/versions/0002_ledger_schema.py` defining:
+  - `account_type` and `entry_direction` PostgreSQL `ENUM` types.
+  - `CHECK (amount_minor > 0)` on `ledger_entries` and `CHECK (char_length(currency) = 3)`.
+  - `ON DELETE RESTRICT` foreign keys from `ledger_entries` to `accounts` and `ledger_transactions`.
+  - Composite index `ix_ledger_entries_account_id_created_at` on `(account_id, created_at)`.
+- Updated `services/payments-api/tests/test_smoke.py` to expect Alembic revision `0002`.
+- Added `services/payments-api/tests/test_ledger_schema.py` using raw SQL against Testcontainers Postgres to verify Postgres itself rejects `amount_minor <= 0`, invalid `direction` enum values, and missing foreign keys, and that the `(account_id, created_at)` index exists.
+
+### What We Learned
+- **Defense in Depth:** App validation protects good clients, while database `CHECK`, `ENUM`, and `FOREIGN KEY` constraints protect data integrity even against raw SQL or buggy workers.
+- **`ON DELETE RESTRICT`:** Prevents deleting an account or transaction that already has posted ledger entries, reinforcing immutability.
+- **Composite Index `(account_id, created_at)`:** Supports fast per-account ledger history and balance queries without scanning the entire table.
+
+### Explain Like I'm 10
+Think of your Python app as a polite store clerk, and **PostgreSQL** as the locked vault in the back:
+- Even if the clerk makes a mistake, the **vault door itself** has rules built in:
+  - *"You can't put `0` or `-5` coins in an entry!"* (`CHECK (amount_minor > 0)`)
+  - *"Direction can only say `DEBIT` or `CREDIT`, not `BANANA`!"* (`ENUM`)
+  - *"You can't write an entry for an account that doesn't exist!"* (`FOREIGN KEY`)
+- And the **index on `(account_id, created_at)`** is like alphabetical tabs in a filing cabinet so you can find Alice's entries in one second.
+
+### Software Engineer Explanation
+- **Database-Enforced Invariants:** Defining `CHECK (amount_minor > 0)`, PostgreSQL `ENUM` types (`account_type`, `entry_direction`), and `ON DELETE RESTRICT` foreign keys in `0002_ledger_schema.py` guarantees referential and domain integrity at the storage layer regardless of which client writes to the DB.
+- **Query Performance:** Indexing `ledger_entries(account_id, created_at)` enables index-only or narrow index-range scans for per-account statements and time-ordered balance aggregations.
+- **Real-DB Constraint Verification:** `test_ledger_schema.py` executes raw SQL via `asyncpg` against Testcontainers Postgres, asserting `CheckViolationError`, `InvalidTextRepresentationError`, and `ForeignKeyViolationError` directly from PostgreSQL.

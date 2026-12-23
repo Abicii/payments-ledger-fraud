@@ -7,14 +7,14 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from app.config import settings
+from app.db.models import Base
 
 config = context.config
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-# Future SQLAlchemy MetaData goes here when models are added
-target_metadata = None
+target_metadata = Base.metadata
 
 
 def get_async_database_url() -> str:
