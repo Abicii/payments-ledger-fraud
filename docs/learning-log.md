@@ -121,3 +121,31 @@ Imagine you're about to drive a car on a road trip:
 - **Twelve-Factor App (Factor III – Config):** Decouples deployment-specific configuration and credentials from application source code, enabling immutable build artifacts across environments while preventing secret leakage in version control.
 - **Schema-Driven Startup Validation:** `pydantic-settings` (`BaseSettings`) binds environment variables and `.env` sources to typed Python attributes with case-insensitive resolution and strict validation at module import time (`settings = Settings()`), enforcing fail-fast semantics.
 - **Precedence & Isolation:** OS/container environment variables take precedence over `.env` fallback files, and `extra="ignore"` prevents unrelated infrastructure variables (e.g., `POSTGRES_*`) from triggering `Extra inputs are not permitted` errors.
+
+---
+
+## PAY-005 · FastAPI Skeleton with Health, Request IDs and Structured Logs
+
+### What We Did
+- Added `asyncpg` and `redis` to `services/payments-api/pyproject.toml`.
+- Created `services/payments-api/app/logging.py` with an async-safe `request_id_ctx` (`ContextVar`), a single-line `JsonFormatter`, and `configure_logging()` wired to root and Uvicorn loggers.
+- Created `services/payments-api/app/middleware.py` with `RequestContextMiddleware` to read or generate `X-Request-ID`, bind it to `request_id_ctx`, log request completion (`method`, `path`, `status_code`, `duration_ms`), and return `X-Request-ID` in response headers.
+- Updated `services/payments-api/app/main.py` to configure JSON logging, register the middleware, keep `GET /health` as a lightweight liveness probe, and add `GET /ready` to verify Postgres (`SELECT 1`) and Redis (`PING`) connectivity (returning `200` or `503`).
+- Added `# type: ignore[call-arg]` to `Settings()` in `services/payments-api/app/config.py` to resolve Pylance's static missing-argument warning.
+
+### What We Learned
+- **Liveness vs. Readiness:** `/health` only confirms the API process is alive; `/ready` verifies downstream dependencies (Postgres, Redis) so load balancers stop routing traffic without needlessly restarting the container.
+- **Request Correlation:** `contextvars.ContextVar` safely isolates each request's `X-Request-ID` across concurrent `async` tasks without passing `request_id` into every function.
+- **Structured Logging:** Emitting single-line JSON logs lets log aggregators filter and group every log line belonging to a single `request_id`.
+
+### Explain Like I'm 10
+Imagine a busy pizza shop:
+- **`/health`** is poking your head in the door and asking *"Hey, are you guys open?"* and the cashier says *"Yep!"*
+- **`/ready`** is asking *"Can you actually bake a pizza right now?"*—the cashier checks if the oven (Postgres) is hot and the dough fridge (Redis) is working before saying *"Ready!"*
+- **`X-Request-ID`** is the **order ticket number** (`#42`) clipped to every pizza box. Whenever anyone in the kitchen yells out an update, they start with `#42`, so you never mix up whose pizza is whose!
+- **JSON logs** are like writing every kitchen note on a neat printed form (`{"order": "#42", "status": "oven hot"}`) instead of scribbling random sentences on napkins.
+
+### Software Engineer Explanation
+- **Probes & Graceful Degradation:** Decoupling `GET /health` (process liveness) from `GET /ready` (dependency readiness via `asyncpg` and `redis.asyncio` with short timeouts and `503` fallback) prevents cascading container restart loops during transient database or cache outages.
+- **Async Context Propagation:** Using `contextvars.ContextVar` inside Starlette `BaseHTTPMiddleware` (with `try/finally` token reset) binds `X-Request-ID` to the current coroutine execution context, ensuring zero cross-request leakage under concurrent asyncio workloads.
+- **Unified Structured Telemetry:** `JsonFormatter` serializes `LogRecord` metadata, `request_id`, and `extra` fields as single-line JSON to stdout, while disabling `uvicorn.access` eliminates un-correlated plain-text access logs so 100% of request-scoped log lines carry `request_id`.
