@@ -19,4 +19,4 @@ class Settings(BaseSettings):
     )
 
 
-settings = Settings()  # type: ignore[call-arg] # type: ignore[call-arg]
+settings = Settings()  # type: ignore[call-arg]

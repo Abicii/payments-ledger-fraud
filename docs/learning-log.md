@@ -386,3 +386,30 @@ Think of `account_balances` as a **digital piggy bank counter**:
 ### Software Engineer Explanation
 - **Materialized Projection with Storage-Layer Overdraft Guard:** `account_balances` caches `balance_minor` per `account_id` with `CHECK (allow_negative OR balance_minor >= 0)`, enforcing non-negative customer wallet invariants directly inside PostgreSQL while permitting contra/funding system accounts (`allow_negative = TRUE`).
 - **Concurrency Control:** Including a monotonic `version` column enables optimistic concurrency control (`UPDATE ... WHERE version = expected_version`) alongside pessimistic locking (`SELECT ... FOR UPDATE`) in high-contention payment flows.
+
+---
+
+## PAY-107 · `post_transaction()` Function
+
+### What We Did
+- Created `services/payments-api/app/db/session.py` providing `build_session_factory()`, `async_session_factory`, and `get_session()` using `sqlalchemy.ext.asyncio`.
+- Created `services/payments-api/app/services/ledger.py` implementing `post_transaction()` and `PostingLeg`:
+  - Validates at least two positive legs with balanced debits and credits per currency.
+  - Opens a single `async with session.begin():` ACID transaction.
+  - Locks `accounts` and `account_balances` with `SELECT ... FOR UPDATE` in deterministic sorted `account_id` order (preventing deadlocks).
+  - Inserts `LedgerTransaction` + `LedgerEntry` rows and updates `AccountBalance` (`balance_minor`, `version`) according to each account's `AccountType` normal balance.
+- Added `services/payments-api/tests/test_post_transaction.py` verifying atomic multi-leg commits and full rollback on overdraft (`IntegrityError`), unbalanced legs, and missing accounts.
+
+### What We Learned
+- **Atomicity (All-or-Nothing):** Wrapping transaction insert, entry inserts, and balance updates inside one `async with session.begin():` block guarantees a failure at any step leaves zero partial rows behind.
+- **Deadlock Prevention:** Always locking `account_balances` rows in sorted `account_id` order prevents circular lock waits under concurrent transfers.
+- **Normal Balance Math:** `CREDIT` increases `LIABILITY`/`EQUITY`/`REVENUE` accounts and decreases `ASSET`/`EXPENSE` accounts; `DEBIT` does the opposite.
+
+### Explain Like I'm 10
+Imagine trading Pokémon cards with a friend:
+- You have to **(1)** write the trade in the logbook, **(2)** hand over your Pikachu, and **(3)** update your card counter.
+- `post_transaction()` puts a **magic bubble** around all 3 steps: if Step 3 fails (because you don't actually have a Pikachu!), the magic bubble pops and **even Step 1 in the logbook disappears** so nobody gets cheated!
+
+### Software Engineer Explanation
+- **Transactional Boundary:** `post_transaction()` executes `LedgerTransaction` creation, `LedgerEntry` appends, and `AccountBalance` updates within a single PostgreSQL ACID transaction (`async with session.begin():`), ensuring full rollback on any domain, constraint, or infrastructure failure.
+- **Deterministic Pessimistic Locking:** Acquiring row locks (`SELECT ... FOR UPDATE`) ordered by `Account.id` eliminates lock-order inversion deadlocks between concurrent transfers touching overlapping account pairs.
