@@ -258,3 +258,27 @@ Think of a ledger like a **pen-only** class notebook for trading stickers:
 - **Append-Only Event-Sourced Accounting:** Modeling state as immutable `ledger_transactions` and `ledger_entries` (in integer minor units) guarantees full auditability and deterministic reconciliation, avoiding lost-update and non-auditable mutation hazards of `UPDATE balance` designs.
 - **Zero-Sum Conservation Invariant:** Enforcing `SUM(debits) == SUM(credits)` per transaction and currency within a single ACID boundary ensures conservation of value across multi-leg postings (e.g., principal + platform fee splits).
 - **CQRS-Style Derived Balances:** Treating `SUM(entries)` as the single source of truth means any cached `account_balances` table used for O(1) read latency or pessimistic locking (`SELECT ... FOR UPDATE`) remains a rebuildable projection.
+
+---
+
+## PAY-102 · Money Representation
+
+### What We Did
+- Created `services/payments-api/app/domain/money.py` with an immutable `Money(amount: int, currency: str)` value object storing integer minor units (e.g., paise) and normalized 3-letter ISO currency codes.
+- Guarded against Python's `bool`-is-an-`int` gotcha (`isinstance(True, int) == True`), rejected floats/strings, and blocked cross-currency arithmetic.
+- Created `services/payments-api/app/schemas/money.py` with `MoneySchema` using Pydantic's `StrictInt` so FastAPI rejects float inputs (`10.5` and `10.0`) instead of coercing `10.0` to `10`.
+- Added `services/payments-api/tests/test_money.py` verifying that integer minor-unit math avoids `0.1 + 0.2` float drift and that the API returns `422` for float amounts.
+
+### What We Learned
+- **Why Integers:** Binary floats cannot represent base-10 decimals like `0.1` or `0.2` exactly (`0.1 + 0.2 != 0.3`). Integer minor units (`10 + 20 == 30`) make ledger math exact.
+- **Pydantic `StrictInt`:** Standard `int` in Pydantic coerces `10.0` to `10`; `StrictInt` is required to reject all float values at the API boundary.
+
+### Explain Like I'm 10
+Instead of counting money as *"half a rupee"* (`0.5` or `0.1 + 0.2`), which makes computers slightly miscount tiny fractions, we **only count in whole paise** (like counting only in 1-paisa coins!).
+- ₹10.50 is just `1050` coins.
+- If someone tries to hand our API `10.5` coins (a broken half-coin!), the API says *"Nope, whole coins only!"* (`422` error).
+
+### Software Engineer Explanation
+- **Exact Fixed-Point Representation:** Representing money as `(amount: int, currency: str)` in minor units eliminates IEEE-754 binary floating-point rounding drift and keeps `SUM(debits) == SUM(credits)` exact.
+- **Immutable Value Object:** Using `@dataclass(frozen=True, slots=True)` enforces value semantics, currency-match invariants on arithmetic, and explicit rejection of `bool` and `float` types.
+- **Strict Boundary Validation:** `pydantic.StrictInt` disables implicit float-to-int coercion (`10.0 -> 10`) on FastAPI JSON payloads, enforcing integer-only contracts with `422 Unprocessable Entity` responses.
