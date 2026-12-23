@@ -8,7 +8,7 @@ async def test_postgres_container_and_migrations(db_conn: asyncpg.Connection) ->
     assert result == 1
 
     version = await db_conn.fetchval("SELECT version_num FROM alembic_version")
-    assert version == "0002"
+    assert version == "0003"
 
 
 async def test_per_test_isolation_part_one(db_conn: asyncpg.Connection) -> None:

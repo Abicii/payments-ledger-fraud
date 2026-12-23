@@ -314,3 +314,28 @@ Think of your Python app as a polite store clerk, and **PostgreSQL** as the lock
 - **Database-Enforced Invariants:** Defining `CHECK (amount_minor > 0)`, PostgreSQL `ENUM` types (`account_type`, `entry_direction`), and `ON DELETE RESTRICT` foreign keys in `0002_ledger_schema.py` guarantees referential and domain integrity at the storage layer regardless of which client writes to the DB.
 - **Query Performance:** Indexing `ledger_entries(account_id, created_at)` enables index-only or narrow index-range scans for per-account statements and time-ordered balance aggregations.
 - **Real-DB Constraint Verification:** `test_ledger_schema.py` executes raw SQL via `asyncpg` against Testcontainers Postgres, asserting `CheckViolationError`, `InvalidTextRepresentationError`, and `ForeignKeyViolationError` directly from PostgreSQL.
+
+---
+
+## PAY-104 · Enforce Balanced Transactions in the Database
+
+### What We Did
+- Created Alembic migration `services/payments-api/alembic/versions/0003_enforce_balanced_transactions.py` defining:
+  - PL/pgSQL trigger function `check_ledger_transaction_balanced()` that sums `DEBIT` vs `CREDIT` amounts per `(transaction_id, currency)` and raises `check_violation` (`23514`) if unbalanced.
+  - `CONSTRAINT TRIGGER trg_ledger_entries_balanced` (`AFTER INSERT OR UPDATE OR DELETE ... DEFERRABLE INITIALLY DEFERRED FOR EACH ROW`).
+- Updated `services/payments-api/tests/test_smoke.py` to expect Alembic revision `0003`.
+- Added `services/payments-api/tests/test_balanced_transactions.py` using real `COMMIT`ting Postgres transactions to verify balanced multi-leg transactions commit while unbalanced or single-sided transactions fail at `COMMIT` and roll back completely.
+
+### What We Learned
+- **Deferred Constraint Triggers:** Because ledger entries are inserted row-by-row, balance checks must be `DEFERRABLE INITIALLY DEFERRED` so Postgres evaluates `debits == credits` at `COMMIT` rather than mid-transaction.
+- **Database-Guaranteed Zero-Sum:** Even if application code has a bug or someone runs raw SQL, Postgres will never commit an unbalanced transaction.
+
+### Explain Like I'm 10
+Imagine putting groceries on a checkout belt one item at a time:
+- If a rule checked *"Has the customer paid the full bill?"* after scanning just the **first** apple, nobody could ever buy anything!
+- A **deferred trigger** waits until you say **"I'm done, check out now!" (`COMMIT`)**—then checks that the money paid equals the total bill. If it doesn't match, the whole checkout cancels and nothing is saved!
+
+### Software Engineer Explanation
+- **ACID-Boundary Invariant Enforcement:** Using PostgreSQL's `CREATE CONSTRAINT TRIGGER ... DEFERRABLE INITIALLY DEFERRED` defers `SUM(debits) == SUM(credits)` validation to transaction `COMMIT`, allowing multi-row `INSERT`s within a transaction while strictly forbidding unbalanced commits.
+- **Multi-Currency Grouping:** Grouping by `currency` inside `check_ledger_transaction_balanced()` ensures each currency leg balances independently and raises `SQLSTATE 23514` (`check_violation`).
+- **Commit-Level Testing:** Unlike rollback-only unit fixtures, `test_balanced_transactions.py` exercises real `COMMIT` boundaries to verify that `INSERT`s succeed mid-transaction and `CheckViolationError` fires upon `COMMIT` with full rollback.
