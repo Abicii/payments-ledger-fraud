@@ -1,4 +1,3 @@
-import enum
 import uuid
 from datetime import datetime
 
@@ -11,14 +10,7 @@ from pydantic import (
     model_validator,
 )
 
-
-class PaymentStatus(enum.StrEnum):
-    """Lifecycle states for a payment."""
-
-    PENDING = "PENDING"
-    COMPLETED = "COMPLETED"
-    FAILED = "FAILED"
-    REVERSED = "REVERSED"
+from app.db.models import PaymentStatus
 
 
 class CreatePaymentRequest(BaseModel):

@@ -33,7 +33,9 @@ async def merchant_headers(
         yield {"X-API-Key": raw_key}
     finally:
         async with engine.begin() as conn:
-            await conn.execute(text("TRUNCATE TABLE idempotency_keys, merchants"))
+            await conn.execute(
+                text("TRUNCATE TABLE payments, idempotency_keys, merchants")
+            )
         await engine.dispose()
 
 

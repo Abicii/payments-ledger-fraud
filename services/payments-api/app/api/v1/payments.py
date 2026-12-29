@@ -1,14 +1,17 @@
 import uuid
-from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, status
+from fastapi.responses import JSONResponse
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import APIError
 from app.core.security import require_merchant
 from app.db.models import Merchant
+from app.db.session import get_session
 from app.schemas.errors import ErrorResponse
-from app.schemas.payments import CreatePaymentRequest, PaymentResponse, PaymentStatus
+from app.schemas.payments import CreatePaymentRequest, PaymentResponse
+from app.services.payments import create_idempotent_payment, get_payment_for_merchant
 
 router = APIRouter(prefix="/v1/payments", tags=["Payments"])
 
@@ -28,7 +31,8 @@ router = APIRouter(prefix="/v1/payments", tags=["Payments"])
 )
 async def create_payment(
     payload: CreatePaymentRequest,
-    _merchant: Annotated[Merchant, Depends(require_merchant)],
+    merchant: Annotated[Merchant, Depends(require_merchant)],
+    session: Annotated[AsyncSession, Depends(get_session)],
     idempotency_key: Annotated[
         str | None,
         Header(
@@ -36,8 +40,8 @@ async def create_payment(
             description="Client-supplied key to safely retry payment creation.",
         ),
     ] = None,
-) -> PaymentResponse:
-    """Contract stub for creating a payment."""
+) -> JSONResponse:
+    """Create a payment idempotently and post a double-entry ledger transaction."""
     if not idempotency_key or not idempotency_key.strip():
         raise APIError(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -45,16 +49,13 @@ async def create_payment(
             message="Idempotency-Key header is required",
         )
 
-    return PaymentResponse(
-        id=uuid.uuid4(),
-        source_account_id=payload.source_account_id,
-        destination_account_id=payload.destination_account_id,
-        amount=payload.amount,
-        currency=payload.currency,
-        status=PaymentStatus.PENDING,
-        reference=payload.reference,
-        created_at=datetime.now(tz=UTC),
+    status_code, body = await create_idempotent_payment(
+        session,
+        merchant_id=merchant.id,
+        idempotency_key=idempotency_key.strip(),
+        payload=payload,
     )
+    return JSONResponse(status_code=status_code, content=body)
 
 
 @router.get(
@@ -70,11 +71,10 @@ async def create_payment(
 )
 async def get_payment(
     payment_id: uuid.UUID,
-    _merchant: Annotated[Merchant, Depends(require_merchant)],
+    merchant: Annotated[Merchant, Depends(require_merchant)],
+    session: Annotated[AsyncSession, Depends(get_session)],
 ) -> PaymentResponse:
-    """Contract stub for retrieving a payment by ID."""
-    raise APIError(
-        status_code=status.HTTP_404_NOT_FOUND,
-        code="PAYMENT_NOT_FOUND",
-        message=f"Payment {payment_id} was not found",
+    """Retrieve a payment belonging to the authenticated merchant."""
+    return await get_payment_for_merchant(
+        session, merchant_id=merchant.id, payment_id=payment_id
     )

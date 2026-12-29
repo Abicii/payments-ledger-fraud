@@ -536,3 +536,29 @@ Think of `Idempotency-Key` like a **claim ticket** at a coat check:
 ### Software Engineer Explanation
 - **Tenant-Isolated Idempotency Store:** Modeling `idempotency_keys` with `PRIMARY KEY (merchant_id, key)` and `JSONB` `response_body` enables lock/insert-first idempotency without cross-merchant key collisions.
 - **HTTP Contract Enforcement:** Explicitly validating `Idempotency-Key` in `create_payment` produces a deterministic `400 Bad Request` (`MISSING_IDEMPOTENCY_KEY`) instead of FastAPI's `422` schema error.
+
+---
+
+## PAY-204 · Idempotent Processing (Happy Path)
+
+### What We Did
+- Added `Payment` model to `services/payments-api/app/db/models.py` and Alembic migration `0009_payments.py`.
+- Created `services/payments-api/app/services/payments.py` implementing `create_idempotent_payment()` and `get_payment_for_merchant()`:
+  - Inserts into `idempotency_keys` with `ON CONFLICT (merchant_id, key) DO NOTHING RETURNING key`.
+  - If inserted: posts the double-entry ledger transaction (`_post_transaction_in_tx`), creates the `Payment` row, and updates `idempotency_keys` to `COMPLETED` with `response_code = 201` and `response_body`.
+  - If conflicted: reads the existing record and branches on `status` (`COMPLETED` replays the exact stored response; `IN_PROGRESS` returns `409`; `FAILED` returns stored error).
+- Wired `POST /v1/payments` and `GET /v1/payments/{payment_id}` in `app/api/v1/payments.py` to the real service.
+- Added `services/payments-api/tests/test_idempotency_happy_path.py` verifying identical `201` responses on retry, single `ledger_transactions` / `payments` row creation, single balance debit, and `GET /v1/payments/{id}` retrieval.
+
+### What We Learned
+- **`INSERT ... ON CONFLICT DO NOTHING`:** Lets PostgreSQL atomically elect one winner under concurrent retries without race-prone `SELECT`-then-`INSERT` logic.
+- **Response Replay:** Storing `response_code` and `JSONB` `response_body` on `idempotency_keys` guarantees retries return byte-for-byte identical responses without re-executing ledger postings.
+
+### Explain Like I'm 10
+Imagine ordering a pizza with a **receipt number** (`Idempotency-Key`):
+- The first time you say *"Make order #555"*, the kitchen writes `#555` on the board, bakes the pizza, and saves a photocopy of your receipt.
+- If your phone glitches and sends *"Make order #555"* a second time, the kitchen sees `#555` is already on the board—so they **don't bake a second pizza or charge you twice**; they just hand you the exact same receipt photocopy!
+
+### Software Engineer Explanation
+- **Atomic Idempotency Claim:** `pg_insert(IdempotencyKey).on_conflict_do_nothing(index_elements=["merchant_id", "key"]).returning(...)` acquires an atomic claim in PostgreSQL before running `_post_transaction_in_tx()` and persisting `Payment` within the same ACID transaction.
+- **Deterministic Replay:** Canonicalized SHA-256 request hashing (`compute_request_hash`) and `JSONB` response persistence allow safe replay on `COMPLETED` keys and `409 Conflict` signaling on `IN_PROGRESS` keys.

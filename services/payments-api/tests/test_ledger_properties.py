@@ -191,8 +191,8 @@ async def test_db_random_transfers_preserve_invariants(
         async with engine.begin() as conn:
             await conn.execute(
                 text(
-                    "TRUNCATE TABLE account_balances, ledger_entries, "
-                    "ledger_transactions, accounts"
+                    "TRUNCATE TABLE payments, idempotency_keys, merchants, "
+                    "account_balances, ledger_entries, ledger_transactions, accounts"
                 )
             )
         await engine.dispose()

@@ -6,16 +6,19 @@ from httpx import AsyncClient
 from sqlalchemy import text
 
 from app.core.security import hash_api_key
-from app.db.models import Merchant
+from app.db.models import Account, AccountBalance, AccountType, Merchant
 from app.db.session import build_session_factory
 
 
 @pytest.fixture
-async def merchant_headers(
+async def contract_env(
     postgres_container: str,
-) -> AsyncGenerator[dict[str, str], None]:
-    """Seed an active merchant and return valid X-API-Key headers."""
+) -> AsyncGenerator[dict[str, object], None]:
+    """Seed an active merchant and funded accounts for contract tests."""
     raw_key = "ll_test_contract_key_12345"
+    src_id = uuid.uuid4()
+    dst_id = uuid.uuid4()
+
     engine, factory = build_session_factory(postgres_container)
     async with factory() as session:
         async with session.begin():
@@ -27,11 +30,52 @@ async def merchant_headers(
                     is_active=True,
                 )
             )
+            session.add(
+                Account(
+                    id=src_id,
+                    name="contract-src",
+                    account_type=AccountType.LIABILITY,
+                    currency="INR",
+                )
+            )
+            session.add(
+                AccountBalance(
+                    account_id=src_id,
+                    balance_minor=50_000,
+                    version=0,
+                    allow_negative=False,
+                )
+            )
+            session.add(
+                Account(
+                    id=dst_id,
+                    name="contract-dst",
+                    account_type=AccountType.LIABILITY,
+                    currency="INR",
+                )
+            )
+            session.add(
+                AccountBalance(
+                    account_id=dst_id,
+                    balance_minor=0,
+                    version=0,
+                    allow_negative=False,
+                )
+            )
     try:
-        yield {"X-API-Key": raw_key}
+        yield {
+            "headers": {"X-API-Key": raw_key},
+            "src_id": str(src_id),
+            "dst_id": str(dst_id),
+        }
     finally:
         async with engine.begin() as conn:
-            await conn.execute(text("TRUNCATE TABLE idempotency_keys, merchants"))
+            await conn.execute(
+                text(
+                    "TRUNCATE TABLE payments, idempotency_keys, merchants, "
+                    "account_balances, ledger_entries, ledger_transactions, accounts"
+                )
+            )
         await engine.dispose()
 
 
@@ -55,17 +99,16 @@ async def test_openapi_schema_renders_payment_routes_and_examples(
 
 
 async def test_create_payment_accepts_integer_amount(
-    client: AsyncClient, merchant_headers: dict[str, str]
+    client: AsyncClient, contract_env: dict[str, object]
 ) -> None:
     """Verify POST /v1/payments returns 201 with PaymentResponse for valid input."""
-    src = str(uuid.uuid4())
-    dst = str(uuid.uuid4())
+    headers = dict(contract_env["headers"])  # type: ignore[arg-type]
     resp = await client.post(
         "/v1/payments",
-        headers={**merchant_headers, "Idempotency-Key": "idem-contract-1"},
+        headers={**headers, "Idempotency-Key": "idem-contract-1"},
         json={
-            "source_account_id": src,
-            "destination_account_id": dst,
+            "source_account_id": contract_env["src_id"],
+            "destination_account_id": contract_env["dst_id"],
             "amount": 5000,
             "currency": "inr",
             "reference": "order-1042",
@@ -73,24 +116,25 @@ async def test_create_payment_accepts_integer_amount(
     )
     assert resp.status_code == 201
     body = resp.json()
-    assert body["source_account_id"] == src
-    assert body["destination_account_id"] == dst
+    assert body["source_account_id"] == contract_env["src_id"]
+    assert body["destination_account_id"] == contract_env["dst_id"]
     assert body["amount"] == 5000
     assert body["currency"] == "INR"
-    assert body["status"] == "PENDING"
+    assert body["status"] == "COMPLETED"
 
 
 @pytest.mark.parametrize("bad_amount", [10.5, 10.0, 0, -100, "5000"])
 async def test_create_payment_rejects_invalid_amounts_with_standard_error(
-    client: AsyncClient, merchant_headers: dict[str, str], bad_amount: object
+    client: AsyncClient, contract_env: dict[str, object], bad_amount: object
 ) -> None:
     """Verify floats and non-positive amounts return standard ErrorResponse."""
+    headers = dict(contract_env["headers"])  # type: ignore[arg-type]
     resp = await client.post(
         "/v1/payments",
-        headers=merchant_headers,
+        headers=headers,
         json={
-            "source_account_id": str(uuid.uuid4()),
-            "destination_account_id": str(uuid.uuid4()),
+            "source_account_id": contract_env["src_id"],
+            "destination_account_id": contract_env["dst_id"],
             "amount": bad_amount,
             "currency": "INR",
         },
@@ -103,11 +147,12 @@ async def test_create_payment_rejects_invalid_amounts_with_standard_error(
 
 
 async def test_get_payment_returns_standard_404_error(
-    client: AsyncClient, merchant_headers: dict[str, str]
+    client: AsyncClient, contract_env: dict[str, object]
 ) -> None:
     """Verify GET /v1/payments/{id} returns standard ErrorResponse on 404."""
+    headers = dict(contract_env["headers"])  # type: ignore[arg-type]
     payment_id = str(uuid.uuid4())
-    resp = await client.get(f"/v1/payments/{payment_id}", headers=merchant_headers)
+    resp = await client.get(f"/v1/payments/{payment_id}", headers=headers)
     assert resp.status_code == 404
     body = resp.json()
     assert body["error"]["code"] == "PAYMENT_NOT_FOUND"

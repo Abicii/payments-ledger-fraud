@@ -35,8 +35,8 @@ async def session_factory(
         async with engine.begin() as conn:
             await conn.execute(
                 text(
-                    "TRUNCATE TABLE account_balances, ledger_entries, "
-                    "ledger_transactions, accounts"
+                    "TRUNCATE TABLE payments, idempotency_keys, merchants, "
+                    "account_balances, ledger_entries, ledger_transactions, accounts"
                 )
             )
         await engine.dispose()
