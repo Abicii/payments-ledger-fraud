@@ -1,6 +1,7 @@
 import hashlib
 import json
 import uuid
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import status
@@ -45,7 +46,11 @@ async def create_idempotent_payment(
     payload: CreatePaymentRequest,
 ) -> tuple[int, dict[str, Any]]:
     """Process a payment idempotently using INSERT ... ON CONFLICT DO NOTHING."""
+    from app.config import settings
+
     request_hash = compute_request_hash(payload)
+    now = datetime.now(tz=UTC)
+    stale_before = now - timedelta(seconds=settings.idempotency_lock_timeout_seconds)
 
     # Clear any read-only autobegin transaction from prior auth dependency lookups.
     if session.in_transaction():
@@ -59,13 +64,30 @@ async def create_idempotent_payment(
                 key=idempotency_key,
                 request_hash=request_hash,
                 status=IdempotencyStatus.IN_PROGRESS,
+                locked_at=now,
             )
             .on_conflict_do_nothing(index_elements=["merchant_id", "key"])
             .returning(IdempotencyKey.key)
         )
-        inserted_key = await session.scalar(insert_stmt)
+        claimed_key = await session.scalar(insert_stmt)
 
-        if inserted_key is not None:
+        # Reclaim the key atomically if stuck IN_PROGRESS past the timeout.
+        if claimed_key is None:
+            reclaim_stmt = (
+                update(IdempotencyKey)
+                .where(
+                    IdempotencyKey.merchant_id == merchant_id,
+                    IdempotencyKey.key == idempotency_key,
+                    IdempotencyKey.status == IdempotencyStatus.IN_PROGRESS,
+                    IdempotencyKey.request_hash == request_hash,
+                    IdempotencyKey.locked_at < stale_before,
+                )
+                .values(locked_at=now, updated_at=now)
+                .returning(IdempotencyKey.key)
+            )
+            claimed_key = await session.scalar(reclaim_stmt)
+
+        if claimed_key is not None:
             try:
                 tx = await _post_transaction_in_tx(
                     session,

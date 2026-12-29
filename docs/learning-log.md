@@ -583,3 +583,25 @@ Imagine ordering a pizza with a **receipt number** (`Idempotency-Key`):
 ### Software Engineer Explanation
 - **Payload Integrity Verification:** `compute_request_hash()` hashes sorted canonical JSON (`json.dumps(..., sort_keys=True, separators=(",", ":"))`) so any parameter mutation under an existing `(merchant_id, key)` fails deterministically with `422 IDEMPOTENCY_PAYLOAD_MISMATCH`.
 - **Concurrency Conflict Handling:** Detecting `IdempotencyStatus.IN_PROGRESS` surfaces `409 Conflict` (`IDEMPOTENCY_IN_PROGRESS`) cleanly to callers.
+
+---
+
+## PAY-206 · Crash Recovery for Stuck Keys
+
+### What We Did
+- Added `idempotency_lock_timeout_seconds: int = 30` to `Settings` in `services/payments-api/app/config.py`.
+- Added `locked_at` (`TIMESTAMPTZ`, `NOT NULL`, `server_default=now()`) to `IdempotencyKey` (`app/db/models.py`) and Alembic migration `0010_idempotency_locked_at.py`.
+- Updated `create_idempotent_payment()` in `services/payments-api/app/services/payments.py` to atomically reclaim expired `IN_PROGRESS` keys (`UPDATE ... WHERE status = 'IN_PROGRESS' AND request_hash = ... AND locked_at < stale_before RETURNING key`) and process the payment in one ACID transaction.
+- Updated `tests/test_smoke.py` (`0010`) and added `services/payments-api/tests/test_idempotency_recovery.py` verifying fresh `IN_PROGRESS` keys return `409` while expired stuck keys are reclaimed and succeed exactly once.
+
+### What We Learned
+- **Leased Locks (`locked_at`):** Without a lock expiration timestamp, a process crash mid-request would leave an `Idempotency-Key` stuck in `IN_PROGRESS` permanently.
+- **Atomic Conditional Reclaim:** Using `UPDATE ... WHERE locked_at < stale_before RETURNING key` ensures only one retrying worker can reclaim an expired key.
+
+### Explain Like I'm 10
+Imagine a bathroom stall with a broken lock if someone climbs out the window:
+- Normally, while someone is inside (`IN_PROGRESS`), the sign says **"Occupied (`409`)"**.
+- **`locked_at`** is a timer on the door: if 30 seconds pass and nobody is actually inside anymore (the worker crashed!), the janitor unlocks the door so the next retry can finish the job **once**!
+
+### Software Engineer Explanation
+- **Crash-Safe Lease Reclamation:** Persisting `locked_at` with a configurable TTL (`idempotency_lock_timeout_seconds`) bounds the duration of `IN_PROGRESS` locks; expired locks are atomically reclaimed via conditional `UPDATE ... RETURNING` guarded by `request_hash` equality, and safe replay is preserved by single-transaction ledger execution.
