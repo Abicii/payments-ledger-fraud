@@ -562,3 +562,24 @@ Imagine ordering a pizza with a **receipt number** (`Idempotency-Key`):
 ### Software Engineer Explanation
 - **Atomic Idempotency Claim:** `pg_insert(IdempotencyKey).on_conflict_do_nothing(index_elements=["merchant_id", "key"]).returning(...)` acquires an atomic claim in PostgreSQL before running `_post_transaction_in_tx()` and persisting `Payment` within the same ACID transaction.
 - **Deterministic Replay:** Canonicalized SHA-256 request hashing (`compute_request_hash`) and `JSONB` response persistence allow safe replay on `COMPLETED` keys and `409 Conflict` signaling on `IN_PROGRESS` keys.
+
+---
+
+## PAY-205 · Duplicate In Flight and Mismatched Payload
+
+### What We Did
+- Added `services/payments-api/tests/test_idempotency_conflicts.py` exercising the two conflict paths in `create_idempotent_payment()`:
+  - **In-flight (`409 Conflict`):** Sending a request whose `(merchant_id, key)` is currently `IN_PROGRESS` returns `409 IDEMPOTENCY_IN_PROGRESS`.
+  - **Mismatched payload (`422 Unprocessable`):** Reusing an `Idempotency-Key` with a different request body (`amount: 3000` vs `2000`) returns `422 IDEMPOTENCY_PAYLOAD_MISMATCH` without creating a second transaction or changing balances.
+
+### What We Learned
+- **Canonical Request Hashing:** Comparing SHA-256 of canonicalized JSON prevents silent bugs where a client accidentally reuses an old `Idempotency-Key` for a new amount or recipient.
+- **Explicit In-Flight Signaling (`409`):** Returning `409 Conflict` on `IN_PROGRESS` keys tells clients to back off and retry safely rather than returning partial state.
+
+### Explain Like I'm 10
+- **409 (In-Flight):** You ask the kitchen *"Is order #555 done?"* while the chef is still baking it—the cashier says *"Hold on, we're still making #555 right now! Ask again in a second."*
+- **422 (Mismatched Payload):** You hand the cashier ticket `#555` (which was for a **cheese pizza**) and ask for **ice cream** instead—the cashier says *"Hey! Ticket #555 was already used for something different!"*
+
+### Software Engineer Explanation
+- **Payload Integrity Verification:** `compute_request_hash()` hashes sorted canonical JSON (`json.dumps(..., sort_keys=True, separators=(",", ":"))`) so any parameter mutation under an existing `(merchant_id, key)` fails deterministically with `422 IDEMPOTENCY_PAYLOAD_MISMATCH`.
+- **Concurrency Conflict Handling:** Detecting `IdempotencyStatus.IN_PROGRESS` surfaces `409 Conflict` (`IDEMPOTENCY_IN_PROGRESS`) cleanly to callers.
