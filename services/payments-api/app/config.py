@@ -8,6 +8,7 @@ class Settings(BaseSettings):
     environment: str = "development"
     log_level: str = "INFO"
     idempotency_lock_timeout_seconds: int = 30
+    idempotency_cache_ttl_seconds: int = 86400
 
     # Required connection strings (no defaults -> fail fast if missing)
     database_url: str

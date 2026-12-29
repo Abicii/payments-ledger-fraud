@@ -1,17 +1,27 @@
 import uuid
 from typing import Annotated
 
+import redis.asyncio as aioredis
 from fastapi import APIRouter, Depends, Header, status
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import APIError
+from app.core.redis import (
+    get_cached_idempotency,
+    get_redis_client,
+    set_cached_idempotency,
+)
 from app.core.security import require_merchant
 from app.db.models import Merchant
 from app.db.session import get_session
 from app.schemas.errors import ErrorResponse
 from app.schemas.payments import CreatePaymentRequest, PaymentResponse
-from app.services.payments import create_idempotent_payment, get_payment_for_merchant
+from app.services.payments import (
+    compute_request_hash,
+    create_idempotent_payment,
+    get_payment_for_merchant,
+)
 
 router = APIRouter(prefix="/v1/payments", tags=["Payments"])
 
@@ -33,6 +43,7 @@ async def create_payment(
     payload: CreatePaymentRequest,
     merchant: Annotated[Merchant, Depends(require_merchant)],
     session: Annotated[AsyncSession, Depends(get_session)],
+    redis_client: Annotated[aioredis.Redis, Depends(get_redis_client)],
     idempotency_key: Annotated[
         str | None,
         Header(
@@ -41,7 +52,7 @@ async def create_payment(
         ),
     ] = None,
 ) -> JSONResponse:
-    """Create a payment idempotently and post a double-entry ledger transaction."""
+    """Create a payment idempotently with Redis cache-aside and Postgres truth."""
     if not idempotency_key or not idempotency_key.strip():
         raise APIError(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -49,12 +60,43 @@ async def create_payment(
             message="Idempotency-Key header is required",
         )
 
+    from app.config import settings
+
+    clean_key = idempotency_key.strip()
+    merchant_id = merchant.id
+    request_hash = compute_request_hash(payload)
+
+    cached = await get_cached_idempotency(
+        redis_client, merchant_id=merchant_id, key=clean_key
+    )
+    if cached is not None:
+        if cached.get("request_hash") != request_hash:
+            raise APIError(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                code="IDEMPOTENCY_PAYLOAD_MISMATCH",
+                message="Idempotency-Key reused with different request parameters",
+            )
+        return JSONResponse(
+            status_code=int(cached["response_code"]),
+            content=cached["response_body"],
+        )
+
     status_code, body = await create_idempotent_payment(
         session,
-        merchant_id=merchant.id,
-        idempotency_key=idempotency_key.strip(),
+        merchant_id=merchant_id,
+        idempotency_key=clean_key,
         payload=payload,
     )
+    if status_code == status.HTTP_201_CREATED:
+        await set_cached_idempotency(
+            redis_client,
+            merchant_id=merchant_id,
+            key=clean_key,
+            request_hash=request_hash,
+            response_code=status_code,
+            response_body=body,
+            ttl_seconds=settings.idempotency_cache_ttl_seconds,
+        )
     return JSONResponse(status_code=status_code, content=body)
 
 

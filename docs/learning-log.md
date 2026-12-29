@@ -623,3 +623,27 @@ Imagine 50 kids all yelling *"Make order #1!"* into the kitchen at the exact sam
 
 ### Software Engineer Explanation
 - **High-Concurrency Idempotency Verification:** `asyncio.gather()` drives 50 concurrent requests against `create_idempotent_payment()`, proving PostgreSQL's `ON CONFLICT DO NOTHING` + unique `(merchant_id, key)` index prevents duplicate ledger postings under bursty retry storms.
+
+---
+
+## PAY-208 · Redis Fast Path for Completed Responses
+
+### What We Did
+- Added `idempotency_cache_ttl_seconds: int = 86400` to `Settings` in `services/payments-api/app/config.py`.
+- Created `services/payments-api/app/core/redis.py` with `get_redis_client()`, `get_cached_idempotency()`, and `set_cached_idempotency()` (using `SET ... EX <ttl>`), failing open on Redis errors so Postgres remains the source of truth.
+- Wired cache-aside into `POST /v1/payments` (`app/api/v1/payments.py`): checks Redis before calling `create_idempotent_payment()`, enforces `IDEMPOTENCY_PAYLOAD_MISMATCH` (`422`) on cache hits too, and caches `201` responses on miss.
+- Added `services/payments-api/tests/test_redis_idempotency_cache.py` (with a real `redis:7-alpine` Testcontainer) verifying cache hits skip Postgres and `FLUSHDB` falls back cleanly to Postgres with zero duplicate transactions.
+
+### What We Learned
+- **Cache-Aside Pattern:** Redis serves fast-path reads for completed idempotent responses with a TTL (`EX`), while PostgreSQL stays the authoritative source of truth.
+- **Fail-Open Caching:** Wrapping cache reads/writes in `try/except` ensures a Redis restart or `FLUSHDB` never breaks payment correctness.
+
+### Explain Like I'm 10
+Think of **Redis** as a sticky note taped right on the cashier's monitor, and **Postgres** as the big filing cabinet in the back:
+- After finishing order `#555`, the cashier tapes a copy of the receipt onto the monitor (`SET ... EX 86400`).
+- If you ask for `#555` again, the cashier grabs the sticky note in 1 millisecond without walking to the filing cabinet!
+- If someone wipes the monitor clean (`FLUSHDB`), no problem—the cashier just walks to the filing cabinet (Postgres), gets the real receipt, and tapes a new sticky note up!
+
+### Software Engineer Explanation
+- **Cache-Aside with TTL (`SET EX`):** `POST /v1/payments` probes `idem:{merchant_id}:{key}` in Redis before invoking `create_idempotent_payment()`; hits verify `request_hash` and short-circuit DB idempotency/ledger reads, while misses fall back to Postgres and asynchronously populate Redis with `EX` expiration.
+- **Authoritative Persistence:** Because `idempotency_keys` and `ledger_transactions` live in PostgreSQL, cache eviction, `FLUSHDB`, or Redis unavailability degrades latency gracefully without compromising exactly-once semantics.
