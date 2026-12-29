@@ -513,3 +513,26 @@ Think of an API key like a **secret clubhouse password**:
 - **Why:** `pytest-asyncio` (with `function` loop scope) creates a brand-new `asyncio` event loop for each test and closes it when the test finishes. `app/db/session.py` cached a module-level `AsyncEngine` connection pool bound to **Test 1's event loop**—so **Test 2** tried to reuse a dead socket/loop.
 - **How We Fixed It:** Overrode `app.dependency_overrides[get_session]` inside `conftest.py`'s `client` fixture to build a fresh `AsyncEngine` on each test's event loop and `await engine.dispose()` in `finally:`.
 - **Key Takeaway:** Never share a module-level async DB connection pool across tests that each spin up their own event loop—always scope test engines/pools to the test's loop (or override the FastAPI dependency in `conftest.py`).
+
+---
+
+## PAY-203 · Idempotency Table and Required Header
+
+### What We Did
+- Added `IdempotencyStatus` (`IN_PROGRESS`, `COMPLETED`, `FAILED`) and `IdempotencyKey` model to `services/payments-api/app/db/models.py` with composite primary key `(merchant_id, key)`, `request_hash`, `status`, `response_code`, and `JSONB` `response_body`.
+- Created Alembic migration `0008_idempotency_keys.py` (`idempotency_status` enum + `idempotency_keys` table + FK to `merchants.id`).
+- Enforced `Idempotency-Key` header on `POST /v1/payments` in `services/payments-api/app/api/v1/payments.py`, returning `400 MISSING_IDEMPOTENCY_KEY` when missing or blank.
+- Updated `tests/test_smoke.py` (`0008`), `tests/test_auth.py`, and added `tests/test_idempotency_schema.py`.
+
+### What We Learned
+- **Merchant-Scoped Keys:** Using `(merchant_id, key)` as the composite primary key ensures two merchants can safely use the same key (like `"order-1"`) without colliding, while blocking duplicate keys for the same merchant.
+- **Explicit `400` vs. Default `422`:** FastAPI's required `Header(...)` returns `422` by default; checking `Idempotency-Key` explicitly lets us return `400 Bad Request` cleanly.
+
+### Explain Like I'm 10
+Think of `Idempotency-Key` like a **claim ticket** at a coat check:
+- You're not allowed to drop off a coat without a ticket number (`400` if missing!).
+- Every merchant has their own ticket board (`(merchant_id, key)`), so Merchant A's ticket `#1` and Merchant B's ticket `#1` never get mixed up!
+
+### Software Engineer Explanation
+- **Tenant-Isolated Idempotency Store:** Modeling `idempotency_keys` with `PRIMARY KEY (merchant_id, key)` and `JSONB` `response_body` enables lock/insert-first idempotency without cross-merchant key collisions.
+- **HTTP Contract Enforcement:** Explicitly validating `Idempotency-Key` in `create_payment` produces a deterministic `400 Bad Request` (`MISSING_IDEMPOTENCY_KEY`) instead of FastAPI's `422` schema error.

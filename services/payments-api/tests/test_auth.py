@@ -42,7 +42,7 @@ async def seeded_merchants(
         yield {"active": active_key, "inactive": inactive_key}
     finally:
         async with engine.begin() as conn:
-            await conn.execute(text("TRUNCATE TABLE merchants"))
+            await conn.execute(text("TRUNCATE TABLE idempotency_keys, merchants"))
         await engine.dispose()
 
 
@@ -90,7 +90,10 @@ async def test_valid_api_key_succeeds_and_is_never_logged(
     with caplog.at_level(logging.DEBUG):
         resp = await client.post(
             "/v1/payments",
-            headers={"X-API-Key": active_key},
+            headers={
+                "X-API-Key": active_key,
+                "Idempotency-Key": "idem-auth-test-1",
+            },
             json={
                 "source_account_id": str(uuid.uuid4()),
                 "destination_account_id": str(uuid.uuid4()),

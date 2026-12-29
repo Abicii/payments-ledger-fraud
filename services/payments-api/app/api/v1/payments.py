@@ -38,7 +38,13 @@ async def create_payment(
     ] = None,
 ) -> PaymentResponse:
     """Contract stub for creating a payment."""
-    _ = idempotency_key
+    if not idempotency_key or not idempotency_key.strip():
+        raise APIError(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            code="MISSING_IDEMPOTENCY_KEY",
+            message="Idempotency-Key header is required",
+        )
+
     return PaymentResponse(
         id=uuid.uuid4(),
         source_account_id=payload.source_account_id,
