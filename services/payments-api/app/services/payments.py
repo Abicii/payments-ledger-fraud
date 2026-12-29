@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import status
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -235,3 +235,15 @@ async def get_payment_for_merchant(
         reference=payment.reference,
         created_at=payment.created_at,
     )
+
+
+async def prune_expired_idempotency_keys(
+    session: AsyncSession, *, retention_hours: int = 24
+) -> int:
+    """Delete idempotency_keys older than retention_hours (Stripe 24h rule)."""
+    cutoff = datetime.now(tz=UTC) - timedelta(hours=retention_hours)
+    async with session.begin():
+        result = await session.execute(
+            delete(IdempotencyKey).where(IdempotencyKey.created_at < cutoff)
+        )
+        return int(result.rowcount or 0)

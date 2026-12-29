@@ -32,7 +32,11 @@ async def api_error_handler(_request: Request, exc: APIError) -> JSONResponse:
             details=exc.details,
         )
     )
-    return JSONResponse(status_code=exc.status_code, content=envelope.model_dump())
+    return JSONResponse(
+        status_code=exc.status_code,
+        content=envelope.model_dump(),
+        headers=exc.headers,
+    )
 
 
 @app.exception_handler(RequestValidationError)

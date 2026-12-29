@@ -647,3 +647,42 @@ Think of **Redis** as a sticky note taped right on the cashier's monitor, and **
 ### Software Engineer Explanation
 - **Cache-Aside with TTL (`SET EX`):** `POST /v1/payments` probes `idem:{merchant_id}:{key}` in Redis before invoking `create_idempotent_payment()`; hits verify `request_hash` and short-circuit DB idempotency/ledger reads, while misses fall back to Postgres and asynchronously populate Redis with `EX` expiration.
 - **Authoritative Persistence:** Because `idempotency_keys` and `ledger_transactions` live in PostgreSQL, cache eviction, `FLUSHDB`, or Redis unavailability degrades latency gracefully without compromising exactly-once semantics.
+
+---
+
+## PAY-209 · Idempotency Key Retention Job
+
+### What We Did
+- Added `prune_expired_idempotency_keys()` in `services/payments-api/app/services/payments.py` and CLI job `services/payments-api/app/jobs/prune_idempotency_keys.py` (with `make prune-idempotency` target in `Makefile`).
+- Documented the 24-hour retention rule (matching Stripe's policy and our 24h Redis TTL) in `README.md`.
+- Added `services/payments-api/tests/test_idempotency_retention.py` verifying keys older than 24 hours are deleted while newer keys remain.
+
+### What We Learned
+- **Bounded Table Growth:** Pruning `idempotency_keys` older than 24 hours keeps the table fast and aligned with the 24-hour Redis cache TTL.
+
+### Explain Like I'm 10
+Just like a coffee shop throws away yesterday's paper order slips at the end of the day so the counter doesn't overflow, `prune_idempotency_keys` cleans out old receipts after **24 hours** while keeping today's slips safe.
+
+### Software Engineer Explanation
+- **Scheduled Retention Hygiene:** `prune_expired_idempotency_keys()` performs a single set-based `DELETE WHERE created_at < now() - interval '24 hours'`, keeping index size bounded and matching Stripe's documented 24h idempotency window.
+
+---
+
+## PAY-210 · Per-Merchant Rate Limit with a Redis Lua Token Bucket
+
+### What We Did
+- Added `rate_limit_capacity` and `rate_limit_refill_per_second` to `Settings` (`app/config.py`) and header support on `APIError` (`app/core/exceptions.py`, `app/main.py`).
+- Created `services/payments-api/app/core/rate_limit.py` implementing an atomic Redis Lua token bucket (`EVAL`) and `enforce_merchant_rate_limit()` dependency returning `429 RATE_LIMIT_EXCEEDED` with a `Retry-After` header when empty (failing open if Redis is unavailable).
+- Added `services/payments-api/tests/test_rate_limit.py` simulating a 12-request burst across **2 independent FastAPI replicas** sharing one `redis:7-alpine` container, proving the global `capacity=6` limit is enforced across both replicas and isolated per merchant.
+
+### What We Learned
+- **Why Lua `EVAL`:** Running refill + check + decrement inside a single Redis Lua script makes the token bucket atomic, preventing race conditions when multiple API replicas share one limit.
+- **`Retry-After` Header:** Returning `429` with `Retry-After` tells well-behaved clients exactly how many seconds to wait before retrying.
+
+### Explain Like I'm 10
+Imagine a carnival ride where two ticket booths (`Replica 1` and `Replica 2`) share **one jar of 6 tokens** in the middle:
+- Before letting someone on, the booth checks the shared jar in one quick grab (Lua script).
+- Once all 6 tokens are gone, both booths say *"Bucket's empty! Come back in X seconds!"* (`429` + `Retry-After`).
+
+### Software Engineer Explanation
+- **Distributed Atomic Rate Limiting:** Executing the token-bucket refill and decrement inside Redis `EVAL` guarantees linearizable per-merchant enforcement across horizontally scaled API replicas (`rl:merchant:{merchant_id}`), returning `429 Too Many Requests` with `Retry-After` when tokens `< 1` and failing open on Redis outages.

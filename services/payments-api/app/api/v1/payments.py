@@ -7,12 +7,12 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import APIError
+from app.core.rate_limit import enforce_merchant_rate_limit
 from app.core.redis import (
     get_cached_idempotency,
     get_redis_client,
     set_cached_idempotency,
 )
-from app.core.security import require_merchant
 from app.db.models import Merchant
 from app.db.session import get_session
 from app.schemas.errors import ErrorResponse
@@ -37,11 +37,12 @@ router = APIRouter(prefix="/v1/payments", tags=["Payments"])
         401: {"model": ErrorResponse, "description": "Missing or invalid API key"},
         409: {"model": ErrorResponse, "description": "Idempotency conflict"},
         422: {"model": ErrorResponse, "description": "Validation error"},
+        429: {"model": ErrorResponse, "description": "Rate limit exceeded"},
     },
 )
 async def create_payment(
     payload: CreatePaymentRequest,
-    merchant: Annotated[Merchant, Depends(require_merchant)],
+    merchant: Annotated[Merchant, Depends(enforce_merchant_rate_limit)],
     session: Annotated[AsyncSession, Depends(get_session)],
     redis_client: Annotated[aioredis.Redis, Depends(get_redis_client)],
     idempotency_key: Annotated[
@@ -109,11 +110,12 @@ async def create_payment(
         401: {"model": ErrorResponse, "description": "Missing or invalid API key"},
         404: {"model": ErrorResponse, "description": "Payment not found"},
         422: {"model": ErrorResponse, "description": "Invalid UUID"},
+        429: {"model": ErrorResponse, "description": "Rate limit exceeded"},
     },
 )
 async def get_payment(
     payment_id: uuid.UUID,
-    merchant: Annotated[Merchant, Depends(require_merchant)],
+    merchant: Annotated[Merchant, Depends(enforce_merchant_rate_limit)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> PaymentResponse:
     """Retrieve a payment belonging to the authenticated merchant."""

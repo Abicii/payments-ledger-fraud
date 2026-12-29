@@ -89,9 +89,14 @@ async def parallel_env(
 
 
 async def test_50_simultaneous_identical_requests_create_one_payment(
-    client: AsyncClient, parallel_env: dict[str, object]
+    client: AsyncClient,
+    parallel_env: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Fire 50 identical POST /v1/payments concurrently and assert 1 tx & 1 debit."""
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "rate_limit_capacity", 100)
     headers = {
         **dict(parallel_env["headers"]),  # type: ignore[arg-type]
         "Idempotency-Key": "parallel-burst-order-1",

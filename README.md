@@ -79,3 +79,13 @@ Run pre-commit hooks manually on all files:
 ```bash
 pre-commit run --all-files
 ```
+
+## Idempotency Key Retention Policy
+
+Following Stripe's 24-hour idempotency key retention rule, `idempotency_keys` rows (and Redis fast-path cache entries) are retained for **24 hours** (`IDEMPOTENCY_RETENTION_HOURS=24`, `IDEMPOTENCY_CACHE_TTL_SECONDS=86400`).
+
+Run the retention cleanup job manually or via cron/scheduled task:
+```bash
+docker compose exec payments-api python -m app.jobs.prune_idempotency_keys
+# or: make prune-idempotency
+```

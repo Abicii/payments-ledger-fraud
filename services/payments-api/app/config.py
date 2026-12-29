@@ -9,6 +9,9 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     idempotency_lock_timeout_seconds: int = 30
     idempotency_cache_ttl_seconds: int = 86400
+    idempotency_retention_hours: int = 24
+    rate_limit_capacity: int = 20
+    rate_limit_refill_per_second: float = 5.0
 
     # Required connection strings (no defaults -> fail fast if missing)
     database_url: str
