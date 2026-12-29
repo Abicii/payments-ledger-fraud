@@ -605,3 +605,21 @@ Imagine a bathroom stall with a broken lock if someone climbs out the window:
 
 ### Software Engineer Explanation
 - **Crash-Safe Lease Reclamation:** Persisting `locked_at` with a configurable TTL (`idempotency_lock_timeout_seconds`) bounds the duration of `IN_PROGRESS` locks; expired locks are atomically reclaimed via conditional `UPDATE ... RETURNING` guarded by `request_hash` equality, and safe replay is preserved by single-transaction ledger execution.
+
+---
+
+## PAY-207 · Parallel Duplicate Test
+
+### What We Did
+- Added `services/payments-api/tests/test_parallel_duplicates.py` firing **50 simultaneous identical `POST /v1/payments` requests** via `asyncio.gather()`.
+- Verified every response is either an identical `201` replay or `409`, while Postgres contains **exactly 1 `Payment`**, **1 `LedgerTransaction`**, and **1 debit** (`100,000` → `97,500`).
+
+### What We Learned
+- **PostgreSQL Unique-Index Serialization:** When 50 concurrent transactions run `INSERT INTO idempotency_keys ... ON CONFLICT DO NOTHING`, Postgres's unique-index row lock ensures only 1 transaction wins and executes the payment, while the rest wait and replay the committed `201` response (or return `409`).
+
+### Explain Like I'm 10
+Imagine 50 kids all yelling *"Make order #1!"* into the kitchen at the exact same second:
+- Because only **one** person can write `#1` on the chalkboard first (`ON CONFLICT DO NOTHING`), the other 49 all stop, look at the board, and get a photocopy of the exact same receipt—so only **1** pizza ever gets baked!
+
+### Software Engineer Explanation
+- **High-Concurrency Idempotency Verification:** `asyncio.gather()` drives 50 concurrent requests against `create_idempotent_payment()`, proving PostgreSQL's `ON CONFLICT DO NOTHING` + unique `(merchant_id, key)` index prevents duplicate ledger postings under bursty retry storms.
