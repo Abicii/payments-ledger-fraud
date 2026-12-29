@@ -454,3 +454,26 @@ Because our ledger is written in **pen** (never pencil!), if you accidentally ch
 ### Software Engineer Explanation
 - **Immutable Compensating Postings:** `reverse()` preserves full audit history by appending a balanced contra-transaction linked via `reverses_transaction_id` rather than mutating `ledger_entries`.
 - **Idempotent Reversal Guard:** Acquiring `SELECT ... FOR UPDATE` on the target `ledger_transactions` row plus enforcing a `UNIQUE` index on `reverses_transaction_id` eliminates concurrent double-reversal race conditions.
+
+---
+
+## PAY-201 · API Contract (`POST /v1/payments` & `GET /v1/payments/{id}`)
+
+### What We Did
+- Created `services/payments-api/app/schemas/errors.py` defining a standard `ErrorResponse` (`error.code`, `error.message`, `error.request_id`, `error.details`) with Swagger examples.
+- Created `services/payments-api/app/schemas/payments.py` defining `PaymentStatus`, `CreatePaymentRequest` (enforcing `StrictInt > 0`, 3-letter currency, and distinct source/destination accounts), and `PaymentResponse` with Swagger examples.
+- Created `services/payments-api/app/api/v1/payments.py` exposing `POST /v1/payments` (`201`) and `GET /v1/payments/{payment_id}` (`200` / `404`), plus `APIError` for structured domain errors.
+- Registered the router and global `APIError` / `RequestValidationError` handlers in `services/payments-api/app/main.py` so every error includes `request_id` in the standard `ErrorResponse` envelope.
+- Added `services/payments-api/tests/test_payments_contract.py` verifying `/openapi.json` examples, integer-only `POST /v1/payments`, and standard `ErrorResponse` on `422` and `404`.
+
+### What We Learned
+- **Contract-First API Design:** Defining Pydantic request/response/error schemas and Swagger examples early gives frontend and QA a concrete contract before persistence and idempotency logic are wired in.
+- **Consistent Error Envelope:** Custom FastAPI exception handlers ensure validation (`422`) and domain (`404`, `409`) errors share one predictable JSON structure with `request_id` correlation.
+
+### Explain Like I'm 10
+Think of an **API contract** like a restaurant menu before the kitchen starts cooking:
+- It shows the exact **order form** (`CreatePaymentRequest`), what the **receipt** looks like (`PaymentResponse`), and what the **sorry note** looks like if you ask for something unavailable (`ErrorResponse`)—with sample pictures right in Swagger (`/docs`)!
+
+### Software Engineer Explanation
+- **OpenAPI-Driven Contracts:** Explicit `response_model`, `responses={...}`, and `ConfigDict(json_schema_extra={"examples": ...})` on `CreatePaymentRequest`, `PaymentResponse`, and `ErrorResponse` generate complete OpenAPI 3.1 documentation in `/docs`.
+- **Uniform Error Serialization:** Overriding `RequestValidationError` and `APIError` handlers guarantees all client/domain errors emit the `ErrorResponse` envelope enriched with `request_id_ctx.get()`.
