@@ -15,8 +15,8 @@ async def commit_conn(
         yield conn
     finally:
         await conn.execute(
-            "TRUNCATE TABLE account_balances, ledger_entries, "
-            "ledger_transactions, accounts"
+            "TRUNCATE TABLE payments, idempotency_keys, merchants, "
+            "account_balances, ledger_entries, ledger_transactions, accounts"
         )
         await conn.close()
 

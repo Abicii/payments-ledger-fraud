@@ -454,3 +454,235 @@ Because our ledger is written in **pen** (never pencil!), if you accidentally ch
 ### Software Engineer Explanation
 - **Immutable Compensating Postings:** `reverse()` preserves full audit history by appending a balanced contra-transaction linked via `reverses_transaction_id` rather than mutating `ledger_entries`.
 - **Idempotent Reversal Guard:** Acquiring `SELECT ... FOR UPDATE` on the target `ledger_transactions` row plus enforcing a `UNIQUE` index on `reverses_transaction_id` eliminates concurrent double-reversal race conditions.
+
+---
+
+## PAY-201 · API Contract (`POST /v1/payments` & `GET /v1/payments/{id}`)
+
+### What We Did
+- Created `services/payments-api/app/schemas/errors.py` defining a standard `ErrorResponse` (`error.code`, `error.message`, `error.request_id`, `error.details`) with Swagger examples.
+- Created `services/payments-api/app/schemas/payments.py` defining `PaymentStatus`, `CreatePaymentRequest` (enforcing `StrictInt > 0`, 3-letter currency, and distinct source/destination accounts), and `PaymentResponse` with Swagger examples.
+- Created `services/payments-api/app/api/v1/payments.py` exposing `POST /v1/payments` (`201`) and `GET /v1/payments/{payment_id}` (`200` / `404`), plus `APIError` for structured domain errors.
+- Registered the router and global `APIError` / `RequestValidationError` handlers in `services/payments-api/app/main.py` so every error includes `request_id` in the standard `ErrorResponse` envelope.
+- Added `services/payments-api/tests/test_payments_contract.py` verifying `/openapi.json` examples, integer-only `POST /v1/payments`, and standard `ErrorResponse` on `422` and `404`.
+
+### What We Learned
+- **Contract-First API Design:** Defining Pydantic request/response/error schemas and Swagger examples early gives frontend and QA a concrete contract before persistence and idempotency logic are wired in.
+- **Consistent Error Envelope:** Custom FastAPI exception handlers ensure validation (`422`) and domain (`404`, `409`) errors share one predictable JSON structure with `request_id` correlation.
+
+### Explain Like I'm 10
+Think of an **API contract** like a restaurant menu before the kitchen starts cooking:
+- It shows the exact **order form** (`CreatePaymentRequest`), what the **receipt** looks like (`PaymentResponse`), and what the **sorry note** looks like if you ask for something unavailable (`ErrorResponse`)—with sample pictures right in Swagger (`/docs`)!
+
+### Software Engineer Explanation
+- **OpenAPI-Driven Contracts:** Explicit `response_model`, `responses={...}`, and `ConfigDict(json_schema_extra={"examples": ...})` on `CreatePaymentRequest`, `PaymentResponse`, and `ErrorResponse` generate complete OpenAPI 3.1 documentation in `/docs`.
+- **Uniform Error Serialization:** Overriding `RequestValidationError` and `APIError` handlers guarantees all client/domain errors emit the `ErrorResponse` envelope enriched with `request_id_ctx.get()`.
+
+---
+
+## PAY-202 · Merchant API-Key Authentication
+
+### What We Did
+- Added `Merchant` model (`id`, `name`, `api_key_hash` `VARCHAR(64) UNIQUE`, `is_active`, `created_at`) to `services/payments-api/app/db/models.py` and Alembic migration `0007_merchants.py`.
+- Created `services/payments-api/app/core/exceptions.py` (`APIError`) and `services/payments-api/app/core/security.py`:
+  - `hash_api_key()` computes the SHA-256 hex digest of an API key.
+  - `require_merchant()` extracts `X-API-Key` via FastAPI's `APIKeyHeader`, queries active `Merchant` rows by hash, verifies equality in constant time with `hmac.compare_digest()`, and raises `401 UNAUTHORIZED` on failure.
+- Protected `POST /v1/payments` and `GET /v1/payments/{payment_id}` with `Depends(require_merchant)`.
+- Updated `tests/test_smoke.py` (`0007`), `tests/test_payments_contract.py` (with valid merchant headers), and added `tests/test_auth.py` verifying `401` on missing/wrong/inactive keys and asserting raw keys never appear in logs.
+
+### What We Learned
+- **Hash API Keys at Rest:** Storing SHA-256 digests instead of raw keys protects credentials if a database backup leaks.
+- **Constant-Time Comparison:** `hmac.compare_digest()` prevents timing side-channel leaks when comparing key digests.
+- **Zero Secret Logging:** Middleware and error handlers never log request headers or raw keys, and `caplog` tests verify secrets stay out of logs.
+
+### Explain Like I'm 10
+Think of an API key like a **secret clubhouse password**:
+- Instead of writing the actual password in the guestbook, the bouncer writes down its **scrambled fingerprint** (SHA-256 hash).
+- When a merchant shows up, the bouncer scrambles their key and checks if the fingerprints match—and always takes the exact same amount of time (`compare_digest`) so nobody can guess letters by timing the bouncer!
+- And the bouncer **never** writes the secret password onto the daily log sheet.
+
+### Software Engineer Explanation
+- **OWASP API Security (Broken Authentication):** `merchants.api_key_hash` stores 64-char SHA-256 hex digests (never plaintext keys); `require_merchant` performs indexed hash lookup on `is_active = TRUE` and validates with `hmac.compare_digest` to prevent timing attacks.
+- **Log Hygiene:** `RequestContextMiddleware` logs only method, path, status, and latency, and `tests/test_auth.py` asserts via `caplog` that neither valid nor invalid raw keys leak into application logs.
+
+---
+
+### Troubleshooting Note · `pytest-asyncio` & `asyncpg` Closed Event Loop (`AttributeError: 'NoneType' object has no attribute 'send'`)
+
+- **What Happened:** After adding DB-backed auth (`get_session`), the first HTTP test passed, and the next HTTP test crashed inside `asyncpg` with `AttributeError: 'NoneType' object has no attribute 'send'`.
+- **Why:** `pytest-asyncio` (with `function` loop scope) creates a brand-new `asyncio` event loop for each test and closes it when the test finishes. `app/db/session.py` cached a module-level `AsyncEngine` connection pool bound to **Test 1's event loop**—so **Test 2** tried to reuse a dead socket/loop.
+- **How We Fixed It:** Overrode `app.dependency_overrides[get_session]` inside `conftest.py`'s `client` fixture to build a fresh `AsyncEngine` on each test's event loop and `await engine.dispose()` in `finally:`.
+- **Key Takeaway:** Never share a module-level async DB connection pool across tests that each spin up their own event loop—always scope test engines/pools to the test's loop (or override the FastAPI dependency in `conftest.py`).
+
+---
+
+## PAY-203 · Idempotency Table and Required Header
+
+### What We Did
+- Added `IdempotencyStatus` (`IN_PROGRESS`, `COMPLETED`, `FAILED`) and `IdempotencyKey` model to `services/payments-api/app/db/models.py` with composite primary key `(merchant_id, key)`, `request_hash`, `status`, `response_code`, and `JSONB` `response_body`.
+- Created Alembic migration `0008_idempotency_keys.py` (`idempotency_status` enum + `idempotency_keys` table + FK to `merchants.id`).
+- Enforced `Idempotency-Key` header on `POST /v1/payments` in `services/payments-api/app/api/v1/payments.py`, returning `400 MISSING_IDEMPOTENCY_KEY` when missing or blank.
+- Updated `tests/test_smoke.py` (`0008`), `tests/test_auth.py`, and added `tests/test_idempotency_schema.py`.
+
+### What We Learned
+- **Merchant-Scoped Keys:** Using `(merchant_id, key)` as the composite primary key ensures two merchants can safely use the same key (like `"order-1"`) without colliding, while blocking duplicate keys for the same merchant.
+- **Explicit `400` vs. Default `422`:** FastAPI's required `Header(...)` returns `422` by default; checking `Idempotency-Key` explicitly lets us return `400 Bad Request` cleanly.
+
+### Explain Like I'm 10
+Think of `Idempotency-Key` like a **claim ticket** at a coat check:
+- You're not allowed to drop off a coat without a ticket number (`400` if missing!).
+- Every merchant has their own ticket board (`(merchant_id, key)`), so Merchant A's ticket `#1` and Merchant B's ticket `#1` never get mixed up!
+
+### Software Engineer Explanation
+- **Tenant-Isolated Idempotency Store:** Modeling `idempotency_keys` with `PRIMARY KEY (merchant_id, key)` and `JSONB` `response_body` enables lock/insert-first idempotency without cross-merchant key collisions.
+- **HTTP Contract Enforcement:** Explicitly validating `Idempotency-Key` in `create_payment` produces a deterministic `400 Bad Request` (`MISSING_IDEMPOTENCY_KEY`) instead of FastAPI's `422` schema error.
+
+---
+
+## PAY-204 · Idempotent Processing (Happy Path)
+
+### What We Did
+- Added `Payment` model to `services/payments-api/app/db/models.py` and Alembic migration `0009_payments.py`.
+- Created `services/payments-api/app/services/payments.py` implementing `create_idempotent_payment()` and `get_payment_for_merchant()`:
+  - Inserts into `idempotency_keys` with `ON CONFLICT (merchant_id, key) DO NOTHING RETURNING key`.
+  - If inserted: posts the double-entry ledger transaction (`_post_transaction_in_tx`), creates the `Payment` row, and updates `idempotency_keys` to `COMPLETED` with `response_code = 201` and `response_body`.
+  - If conflicted: reads the existing record and branches on `status` (`COMPLETED` replays the exact stored response; `IN_PROGRESS` returns `409`; `FAILED` returns stored error).
+- Wired `POST /v1/payments` and `GET /v1/payments/{payment_id}` in `app/api/v1/payments.py` to the real service.
+- Added `services/payments-api/tests/test_idempotency_happy_path.py` verifying identical `201` responses on retry, single `ledger_transactions` / `payments` row creation, single balance debit, and `GET /v1/payments/{id}` retrieval.
+
+### What We Learned
+- **`INSERT ... ON CONFLICT DO NOTHING`:** Lets PostgreSQL atomically elect one winner under concurrent retries without race-prone `SELECT`-then-`INSERT` logic.
+- **Response Replay:** Storing `response_code` and `JSONB` `response_body` on `idempotency_keys` guarantees retries return byte-for-byte identical responses without re-executing ledger postings.
+
+### Explain Like I'm 10
+Imagine ordering a pizza with a **receipt number** (`Idempotency-Key`):
+- The first time you say *"Make order #555"*, the kitchen writes `#555` on the board, bakes the pizza, and saves a photocopy of your receipt.
+- If your phone glitches and sends *"Make order #555"* a second time, the kitchen sees `#555` is already on the board—so they **don't bake a second pizza or charge you twice**; they just hand you the exact same receipt photocopy!
+
+### Software Engineer Explanation
+- **Atomic Idempotency Claim:** `pg_insert(IdempotencyKey).on_conflict_do_nothing(index_elements=["merchant_id", "key"]).returning(...)` acquires an atomic claim in PostgreSQL before running `_post_transaction_in_tx()` and persisting `Payment` within the same ACID transaction.
+- **Deterministic Replay:** Canonicalized SHA-256 request hashing (`compute_request_hash`) and `JSONB` response persistence allow safe replay on `COMPLETED` keys and `409 Conflict` signaling on `IN_PROGRESS` keys.
+
+---
+
+## PAY-205 · Duplicate In Flight and Mismatched Payload
+
+### What We Did
+- Added `services/payments-api/tests/test_idempotency_conflicts.py` exercising the two conflict paths in `create_idempotent_payment()`:
+  - **In-flight (`409 Conflict`):** Sending a request whose `(merchant_id, key)` is currently `IN_PROGRESS` returns `409 IDEMPOTENCY_IN_PROGRESS`.
+  - **Mismatched payload (`422 Unprocessable`):** Reusing an `Idempotency-Key` with a different request body (`amount: 3000` vs `2000`) returns `422 IDEMPOTENCY_PAYLOAD_MISMATCH` without creating a second transaction or changing balances.
+
+### What We Learned
+- **Canonical Request Hashing:** Comparing SHA-256 of canonicalized JSON prevents silent bugs where a client accidentally reuses an old `Idempotency-Key` for a new amount or recipient.
+- **Explicit In-Flight Signaling (`409`):** Returning `409 Conflict` on `IN_PROGRESS` keys tells clients to back off and retry safely rather than returning partial state.
+
+### Explain Like I'm 10
+- **409 (In-Flight):** You ask the kitchen *"Is order #555 done?"* while the chef is still baking it—the cashier says *"Hold on, we're still making #555 right now! Ask again in a second."*
+- **422 (Mismatched Payload):** You hand the cashier ticket `#555` (which was for a **cheese pizza**) and ask for **ice cream** instead—the cashier says *"Hey! Ticket #555 was already used for something different!"*
+
+### Software Engineer Explanation
+- **Payload Integrity Verification:** `compute_request_hash()` hashes sorted canonical JSON (`json.dumps(..., sort_keys=True, separators=(",", ":"))`) so any parameter mutation under an existing `(merchant_id, key)` fails deterministically with `422 IDEMPOTENCY_PAYLOAD_MISMATCH`.
+- **Concurrency Conflict Handling:** Detecting `IdempotencyStatus.IN_PROGRESS` surfaces `409 Conflict` (`IDEMPOTENCY_IN_PROGRESS`) cleanly to callers.
+
+---
+
+## PAY-206 · Crash Recovery for Stuck Keys
+
+### What We Did
+- Added `idempotency_lock_timeout_seconds: int = 30` to `Settings` in `services/payments-api/app/config.py`.
+- Added `locked_at` (`TIMESTAMPTZ`, `NOT NULL`, `server_default=now()`) to `IdempotencyKey` (`app/db/models.py`) and Alembic migration `0010_idempotency_locked_at.py`.
+- Updated `create_idempotent_payment()` in `services/payments-api/app/services/payments.py` to atomically reclaim expired `IN_PROGRESS` keys (`UPDATE ... WHERE status = 'IN_PROGRESS' AND request_hash = ... AND locked_at < stale_before RETURNING key`) and process the payment in one ACID transaction.
+- Updated `tests/test_smoke.py` (`0010`) and added `services/payments-api/tests/test_idempotency_recovery.py` verifying fresh `IN_PROGRESS` keys return `409` while expired stuck keys are reclaimed and succeed exactly once.
+
+### What We Learned
+- **Leased Locks (`locked_at`):** Without a lock expiration timestamp, a process crash mid-request would leave an `Idempotency-Key` stuck in `IN_PROGRESS` permanently.
+- **Atomic Conditional Reclaim:** Using `UPDATE ... WHERE locked_at < stale_before RETURNING key` ensures only one retrying worker can reclaim an expired key.
+
+### Explain Like I'm 10
+Imagine a bathroom stall with a broken lock if someone climbs out the window:
+- Normally, while someone is inside (`IN_PROGRESS`), the sign says **"Occupied (`409`)"**.
+- **`locked_at`** is a timer on the door: if 30 seconds pass and nobody is actually inside anymore (the worker crashed!), the janitor unlocks the door so the next retry can finish the job **once**!
+
+### Software Engineer Explanation
+- **Crash-Safe Lease Reclamation:** Persisting `locked_at` with a configurable TTL (`idempotency_lock_timeout_seconds`) bounds the duration of `IN_PROGRESS` locks; expired locks are atomically reclaimed via conditional `UPDATE ... RETURNING` guarded by `request_hash` equality, and safe replay is preserved by single-transaction ledger execution.
+
+---
+
+## PAY-207 · Parallel Duplicate Test
+
+### What We Did
+- Added `services/payments-api/tests/test_parallel_duplicates.py` firing **50 simultaneous identical `POST /v1/payments` requests** via `asyncio.gather()`.
+- Verified every response is either an identical `201` replay or `409`, while Postgres contains **exactly 1 `Payment`**, **1 `LedgerTransaction`**, and **1 debit** (`100,000` → `97,500`).
+
+### What We Learned
+- **PostgreSQL Unique-Index Serialization:** When 50 concurrent transactions run `INSERT INTO idempotency_keys ... ON CONFLICT DO NOTHING`, Postgres's unique-index row lock ensures only 1 transaction wins and executes the payment, while the rest wait and replay the committed `201` response (or return `409`).
+
+### Explain Like I'm 10
+Imagine 50 kids all yelling *"Make order #1!"* into the kitchen at the exact same second:
+- Because only **one** person can write `#1` on the chalkboard first (`ON CONFLICT DO NOTHING`), the other 49 all stop, look at the board, and get a photocopy of the exact same receipt—so only **1** pizza ever gets baked!
+
+### Software Engineer Explanation
+- **High-Concurrency Idempotency Verification:** `asyncio.gather()` drives 50 concurrent requests against `create_idempotent_payment()`, proving PostgreSQL's `ON CONFLICT DO NOTHING` + unique `(merchant_id, key)` index prevents duplicate ledger postings under bursty retry storms.
+
+---
+
+## PAY-208 · Redis Fast Path for Completed Responses
+
+### What We Did
+- Added `idempotency_cache_ttl_seconds: int = 86400` to `Settings` in `services/payments-api/app/config.py`.
+- Created `services/payments-api/app/core/redis.py` with `get_redis_client()`, `get_cached_idempotency()`, and `set_cached_idempotency()` (using `SET ... EX <ttl>`), failing open on Redis errors so Postgres remains the source of truth.
+- Wired cache-aside into `POST /v1/payments` (`app/api/v1/payments.py`): checks Redis before calling `create_idempotent_payment()`, enforces `IDEMPOTENCY_PAYLOAD_MISMATCH` (`422`) on cache hits too, and caches `201` responses on miss.
+- Added `services/payments-api/tests/test_redis_idempotency_cache.py` (with a real `redis:7-alpine` Testcontainer) verifying cache hits skip Postgres and `FLUSHDB` falls back cleanly to Postgres with zero duplicate transactions.
+
+### What We Learned
+- **Cache-Aside Pattern:** Redis serves fast-path reads for completed idempotent responses with a TTL (`EX`), while PostgreSQL stays the authoritative source of truth.
+- **Fail-Open Caching:** Wrapping cache reads/writes in `try/except` ensures a Redis restart or `FLUSHDB` never breaks payment correctness.
+
+### Explain Like I'm 10
+Think of **Redis** as a sticky note taped right on the cashier's monitor, and **Postgres** as the big filing cabinet in the back:
+- After finishing order `#555`, the cashier tapes a copy of the receipt onto the monitor (`SET ... EX 86400`).
+- If you ask for `#555` again, the cashier grabs the sticky note in 1 millisecond without walking to the filing cabinet!
+- If someone wipes the monitor clean (`FLUSHDB`), no problem—the cashier just walks to the filing cabinet (Postgres), gets the real receipt, and tapes a new sticky note up!
+
+### Software Engineer Explanation
+- **Cache-Aside with TTL (`SET EX`):** `POST /v1/payments` probes `idem:{merchant_id}:{key}` in Redis before invoking `create_idempotent_payment()`; hits verify `request_hash` and short-circuit DB idempotency/ledger reads, while misses fall back to Postgres and asynchronously populate Redis with `EX` expiration.
+- **Authoritative Persistence:** Because `idempotency_keys` and `ledger_transactions` live in PostgreSQL, cache eviction, `FLUSHDB`, or Redis unavailability degrades latency gracefully without compromising exactly-once semantics.
+
+---
+
+## PAY-209 · Idempotency Key Retention Job
+
+### What We Did
+- Added `prune_expired_idempotency_keys()` in `services/payments-api/app/services/payments.py` and CLI job `services/payments-api/app/jobs/prune_idempotency_keys.py` (with `make prune-idempotency` target in `Makefile`).
+- Documented the 24-hour retention rule (matching Stripe's policy and our 24h Redis TTL) in `README.md`.
+- Added `services/payments-api/tests/test_idempotency_retention.py` verifying keys older than 24 hours are deleted while newer keys remain.
+
+### What We Learned
+- **Bounded Table Growth:** Pruning `idempotency_keys` older than 24 hours keeps the table fast and aligned with the 24-hour Redis cache TTL.
+
+### Explain Like I'm 10
+Just like a coffee shop throws away yesterday's paper order slips at the end of the day so the counter doesn't overflow, `prune_idempotency_keys` cleans out old receipts after **24 hours** while keeping today's slips safe.
+
+### Software Engineer Explanation
+- **Scheduled Retention Hygiene:** `prune_expired_idempotency_keys()` performs a single set-based `DELETE WHERE created_at < now() - interval '24 hours'`, keeping index size bounded and matching Stripe's documented 24h idempotency window.
+
+---
+
+## PAY-210 · Per-Merchant Rate Limit with a Redis Lua Token Bucket
+
+### What We Did
+- Added `rate_limit_capacity` and `rate_limit_refill_per_second` to `Settings` (`app/config.py`) and header support on `APIError` (`app/core/exceptions.py`, `app/main.py`).
+- Created `services/payments-api/app/core/rate_limit.py` implementing an atomic Redis Lua token bucket (`EVAL`) and `enforce_merchant_rate_limit()` dependency returning `429 RATE_LIMIT_EXCEEDED` with a `Retry-After` header when empty (failing open if Redis is unavailable).
+- Added `services/payments-api/tests/test_rate_limit.py` simulating a 12-request burst across **2 independent FastAPI replicas** sharing one `redis:7-alpine` container, proving the global `capacity=6` limit is enforced across both replicas and isolated per merchant.
+
+### What We Learned
+- **Why Lua `EVAL`:** Running refill + check + decrement inside a single Redis Lua script makes the token bucket atomic, preventing race conditions when multiple API replicas share one limit.
+- **`Retry-After` Header:** Returning `429` with `Retry-After` tells well-behaved clients exactly how many seconds to wait before retrying.
+
+### Explain Like I'm 10
+Imagine a carnival ride where two ticket booths (`Replica 1` and `Replica 2`) share **one jar of 6 tokens** in the middle:
+- Before letting someone on, the booth checks the shared jar in one quick grab (Lua script).
+- Once all 6 tokens are gone, both booths say *"Bucket's empty! Come back in X seconds!"* (`429` + `Retry-After`).
+
+### Software Engineer Explanation
+- **Distributed Atomic Rate Limiting:** Executing the token-bucket refill and decrement inside Redis `EVAL` guarantees linearizable per-merchant enforcement across horizontally scaled API replicas (`rl:merchant:{merchant_id}`), returning `429 Too Many Requests` with `Retry-After` when tokens `< 1` and failing open on Redis outages.

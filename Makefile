@@ -1,4 +1,4 @@
-.PHONY: up down build logs migrate lint test
+.PHONY: up down build logs migrate lint test prune-idempotency
 
 up:
 	docker compose up -d --build
@@ -20,3 +20,6 @@ lint:
 
 test:
 	pytest services/payments-api
+
+prune-idempotency:
+	docker compose exec payments-api python -m app.jobs.prune_idempotency_keys
