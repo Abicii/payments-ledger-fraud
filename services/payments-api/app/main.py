@@ -6,9 +6,9 @@ from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from app.api.v1.payments import APIError
 from app.api.v1.payments import router as payments_router
 from app.config import settings
+from app.core.exceptions import APIError
 from app.logging import configure_logging, request_id_ctx
 from app.middleware import RequestContextMiddleware
 from app.schemas.errors import ErrorDetail, ErrorResponse

@@ -46,8 +46,22 @@ async def db_conn(postgres_container: str) -> AsyncGenerator[asyncpg.Connection,
 @pytest.fixture
 async def client(postgres_container: str) -> AsyncGenerator[AsyncClient, None]:
     """Provide an async HTTP test client wired to the FastAPI app."""
+    from app.db.session import build_session_factory, get_session
     from app.main import app
 
+    engine, factory = build_session_factory(postgres_container)
+
+    async def _override_get_session() -> AsyncGenerator:
+        async with factory() as session:
+            yield session
+
+    app.dependency_overrides[get_session] = _override_get_session
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as async_client:
-        yield async_client
+    try:
+        async with AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as async_client:
+            yield async_client
+    finally:
+        app.dependency_overrides.clear()
+        await engine.dispose()

@@ -86,6 +86,26 @@ class AccountBalance(Base):
     )
 
 
+class Merchant(Base):
+    """API-key authenticated merchant principal (stores SHA-256 hash only)."""
+
+    __tablename__ = "merchants"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    api_key_hash: Mapped[str] = mapped_column(
+        String(64), unique=True, nullable=False
+    )
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
 class LedgerTransaction(Base):
     """Atomic business event grouping balanced debit and credit entries."""
 

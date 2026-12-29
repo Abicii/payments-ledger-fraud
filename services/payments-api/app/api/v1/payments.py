@@ -1,31 +1,16 @@
 import uuid
 from datetime import UTC, datetime
-from typing import Any
+from typing import Annotated
 
-from fastapi import APIRouter, Header, status
+from fastapi import APIRouter, Depends, Header, status
 
+from app.core.exceptions import APIError
+from app.core.security import require_merchant
+from app.db.models import Merchant
 from app.schemas.errors import ErrorResponse
 from app.schemas.payments import CreatePaymentRequest, PaymentResponse, PaymentStatus
 
 router = APIRouter(prefix="/v1/payments", tags=["Payments"])
-
-
-class APIError(Exception):
-    """Domain/HTTP error serialized using the standard ErrorResponse envelope."""
-
-    def __init__(
-        self,
-        *,
-        status_code: int,
-        code: str,
-        message: str,
-        details: list[dict[str, Any]] | None = None,
-    ) -> None:
-        self.status_code = status_code
-        self.code = code
-        self.message = message
-        self.details = details
-        super().__init__(message)
 
 
 @router.post(
@@ -36,17 +21,21 @@ class APIError(Exception):
     description="Initiate a payment between two accounts using integer minor units.",
     responses={
         400: {"model": ErrorResponse, "description": "Bad request"},
+        401: {"model": ErrorResponse, "description": "Missing or invalid API key"},
         409: {"model": ErrorResponse, "description": "Idempotency conflict"},
         422: {"model": ErrorResponse, "description": "Validation error"},
     },
 )
 async def create_payment(
     payload: CreatePaymentRequest,
-    idempotency_key: str | None = Header(
-        default=None,
-        alias="Idempotency-Key",
-        description="Client-supplied key to safely retry payment creation.",
-    ),
+    _merchant: Annotated[Merchant, Depends(require_merchant)],
+    idempotency_key: Annotated[
+        str | None,
+        Header(
+            alias="Idempotency-Key",
+            description="Client-supplied key to safely retry payment creation.",
+        ),
+    ] = None,
 ) -> PaymentResponse:
     """Contract stub for creating a payment."""
     _ = idempotency_key
@@ -68,11 +57,15 @@ async def create_payment(
     summary="Get payment by ID",
     description="Retrieve the current status and details of a payment.",
     responses={
+        401: {"model": ErrorResponse, "description": "Missing or invalid API key"},
         404: {"model": ErrorResponse, "description": "Payment not found"},
         422: {"model": ErrorResponse, "description": "Invalid UUID"},
     },
 )
-async def get_payment(payment_id: uuid.UUID) -> PaymentResponse:
+async def get_payment(
+    payment_id: uuid.UUID,
+    _merchant: Annotated[Merchant, Depends(require_merchant)],
+) -> PaymentResponse:
     """Contract stub for retrieving a payment by ID."""
     raise APIError(
         status_code=status.HTTP_404_NOT_FOUND,

@@ -477,3 +477,39 @@ Think of an **API contract** like a restaurant menu before the kitchen starts co
 ### Software Engineer Explanation
 - **OpenAPI-Driven Contracts:** Explicit `response_model`, `responses={...}`, and `ConfigDict(json_schema_extra={"examples": ...})` on `CreatePaymentRequest`, `PaymentResponse`, and `ErrorResponse` generate complete OpenAPI 3.1 documentation in `/docs`.
 - **Uniform Error Serialization:** Overriding `RequestValidationError` and `APIError` handlers guarantees all client/domain errors emit the `ErrorResponse` envelope enriched with `request_id_ctx.get()`.
+
+---
+
+## PAY-202 · Merchant API-Key Authentication
+
+### What We Did
+- Added `Merchant` model (`id`, `name`, `api_key_hash` `VARCHAR(64) UNIQUE`, `is_active`, `created_at`) to `services/payments-api/app/db/models.py` and Alembic migration `0007_merchants.py`.
+- Created `services/payments-api/app/core/exceptions.py` (`APIError`) and `services/payments-api/app/core/security.py`:
+  - `hash_api_key()` computes the SHA-256 hex digest of an API key.
+  - `require_merchant()` extracts `X-API-Key` via FastAPI's `APIKeyHeader`, queries active `Merchant` rows by hash, verifies equality in constant time with `hmac.compare_digest()`, and raises `401 UNAUTHORIZED` on failure.
+- Protected `POST /v1/payments` and `GET /v1/payments/{payment_id}` with `Depends(require_merchant)`.
+- Updated `tests/test_smoke.py` (`0007`), `tests/test_payments_contract.py` (with valid merchant headers), and added `tests/test_auth.py` verifying `401` on missing/wrong/inactive keys and asserting raw keys never appear in logs.
+
+### What We Learned
+- **Hash API Keys at Rest:** Storing SHA-256 digests instead of raw keys protects credentials if a database backup leaks.
+- **Constant-Time Comparison:** `hmac.compare_digest()` prevents timing side-channel leaks when comparing key digests.
+- **Zero Secret Logging:** Middleware and error handlers never log request headers or raw keys, and `caplog` tests verify secrets stay out of logs.
+
+### Explain Like I'm 10
+Think of an API key like a **secret clubhouse password**:
+- Instead of writing the actual password in the guestbook, the bouncer writes down its **scrambled fingerprint** (SHA-256 hash).
+- When a merchant shows up, the bouncer scrambles their key and checks if the fingerprints match—and always takes the exact same amount of time (`compare_digest`) so nobody can guess letters by timing the bouncer!
+- And the bouncer **never** writes the secret password onto the daily log sheet.
+
+### Software Engineer Explanation
+- **OWASP API Security (Broken Authentication):** `merchants.api_key_hash` stores 64-char SHA-256 hex digests (never plaintext keys); `require_merchant` performs indexed hash lookup on `is_active = TRUE` and validates with `hmac.compare_digest` to prevent timing attacks.
+- **Log Hygiene:** `RequestContextMiddleware` logs only method, path, status, and latency, and `tests/test_auth.py` asserts via `caplog` that neither valid nor invalid raw keys leak into application logs.
+
+---
+
+### Troubleshooting Note · `pytest-asyncio` & `asyncpg` Closed Event Loop (`AttributeError: 'NoneType' object has no attribute 'send'`)
+
+- **What Happened:** After adding DB-backed auth (`get_session`), the first HTTP test passed, and the next HTTP test crashed inside `asyncpg` with `AttributeError: 'NoneType' object has no attribute 'send'`.
+- **Why:** `pytest-asyncio` (with `function` loop scope) creates a brand-new `asyncio` event loop for each test and closes it when the test finishes. `app/db/session.py` cached a module-level `AsyncEngine` connection pool bound to **Test 1's event loop**—so **Test 2** tried to reuse a dead socket/loop.
+- **How We Fixed It:** Overrode `app.dependency_overrides[get_session]` inside `conftest.py`'s `client` fixture to build a fresh `AsyncEngine` on each test's event loop and `await engine.dispose()` in `finally:`.
+- **Key Takeaway:** Never share a module-level async DB connection pool across tests that each spin up their own event loop—always scope test engines/pools to the test's loop (or override the FastAPI dependency in `conftest.py`).
